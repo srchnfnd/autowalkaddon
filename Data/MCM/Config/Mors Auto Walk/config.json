@@ -372,7 +372,7 @@
           "type": "text"
         },
         {
-          "text": "User added marker namees may not be applied untile saving and reloading the game.",
+          "text": "User added marker names:\n- Your custom names are used immediately in this mod's menus (e.g. the destination list).\n- The Pip-Boy map label is fixed when the world is created during loading, so a save loaded from the Main Menu may still show the default name (UserMarker N).\n- To refresh the map labels, load the same save once more from the in-game menu (ESC - LOAD). The map then shows your custom names.",
           "type": "text"
         },
         {

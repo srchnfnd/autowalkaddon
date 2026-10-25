@@ -113,7 +113,13 @@ CustomEvent SceneStopped ; Custom event we sent from scene.OnEnd() handlers
 int iWorldSpace = -1 ; 0: Commonwealth, 1: Far Harbor, 2: Nuka World
 bool bStopNotification = true ; whether to show notification/messagebox when walking stops (we toggle this depending on the reason we are stopping - if the reason we stopped is due to user action, we set it to false)
 
+; 속도 조절이 제약(과적/다리 절단 등)으로 막혔음을 알리는 Notification의 스팸 방지용 스로틀.
+float LastSpeedBlockedNotifyTime = -100.0
+float SPEED_BLOCKED_NOTIFY_COOLDOWN = 2.0 const
+
 int TimerCheckArrival = 20
+int TimerStoppingWatchdog = 30 ; STOPPING에서 SceneStopped 미수신 시 강제 정리하는 워치독 타이머
+float StoppingWatchdogTimeout = 2.0 const
 bool bWalking = false ; MorsAW_Scene.IsPlaying() is not reliable
 ObjectReference CurrentCustomDstMarker = None
 bool bPlayerInCombat = false
@@ -130,7 +136,7 @@ bool bWalkingReady = false
 int iSceneStartRetry = 0
 int iMaxSceneStartRetry = 3 const
 float arrivalCheckInterval = 3.0
- 
+
 bool bContinueWalkingToCustomMarker = false
 
 Mors:AutoWalkMarkerDB Property MarkerDBScript Auto const 
@@ -303,6 +309,22 @@ event OnControlUp(string _ctl, float _time)
 	endIf
 endEvent
 
+; 걷기 도중 속도 조절(Forward/Back)이 제약으로 막혔는지 판정한다.
+; 과적(또는 다리 절단으로 인한 절뚝거림) 상태에서는 CheckEncumbranceState가 WalkSpeed를
+; 0으로 강제하므로 유저가 속도를 바꿀 수 없다. 이 경우 조용히 무시하지 않고 이유를 알려준다.
+; 스팸 방지를 위해 SPEED_BLOCKED_NOTIFY_COOLDOWN 동안은 Notification을 반복하지 않는다.
+bool function IsSpeedAdjustmentBlocked()
+	if AWR_JitterMonitor.IsOverEncumbered()
+		float now = Utility.GetCurrentRealTime()
+		if now - LastSpeedBlockedNotifyTime >= SPEED_BLOCKED_NOTIFY_COOLDOWN
+			LastSpeedBlockedNotifyTime = now
+			Debug.Notification("AutoWalk: Overencumbered - walking speed can't be adjusted.")
+		endif
+		return true
+	endif
+	return false
+endFunction
+
 event OnControlDown(string _ctl)
 	Debug.Trace("AutoWalk: OnControlDown(): key=" + _ctl, 1)
 	if _ctl == "MorsAutoWalkHotkey1"
@@ -315,6 +337,10 @@ event OnControlDown(string _ctl)
 	elseIf _ctl == "MorsAutoWalkJitterMarkHotkey"
 		; 디버그용: 사용자가 화면에서 지터를 시각적으로 인지한 순간 누르는 핫키.
 		; ExecuteSample()이 놓친(false negative) 케이스를 나중에 로그로 분석하기 위한 용도.
+		; 키를 누른 시각은 여기서 바로 남긴다. MarkJitterObserved()는 AWR_JitterMonitor의 스크립트 락을 기다리므로
+		; 진동 지터로 발자국 이벤트가 폭주하면 크게 늦게 실행된다. (vibrate_in_elevator_corner.log: 키 입력 14초 뒤에 덤프)
+		; t는 AWR_JitterMonitor의 [SAMPLE] t와 같은 시계(Utility.GetCurrentRealTime)다.
+		Debug.Trace("AutoWalk: [JITTER-MARK-KEY] t=" + Utility.GetCurrentRealTime() + " gen=" + WalkGeneration + " state=" + GetState(), 1)
 		Debug.Notification("AutoWalk: Jitter state marked.")
 		AWR_JitterMonitor.MarkJitterObserved()
 	else
@@ -326,6 +352,9 @@ event OnControlDown(string _ctl)
 		if GetState() == "STOPPING" || GetState() == "STOPPED"
 			return
 		elseIf _ctl == "Forward"  ; ----- 0: slow,   1: fast,   2: jogging,   3: running
+			if IsSpeedAdjustmentBlocked()
+				return
+			endIf
 			if Sneak == 1
 				if WalkSpeed != 2
 					WalkSpeed = 2
@@ -340,6 +369,9 @@ event OnControlDown(string _ctl)
 				endIf
 			endIf
 		elseIf _ctl == "Back"     ; ----- 0: slow,   1: fast,   2: jogging,   3: running
+			if IsSpeedAdjustmentBlocked()
+				return
+			endIf
 			if Sneak == 1
 				if WalkSpeed != 0
 					WalkSpeed = 0
@@ -477,7 +509,7 @@ function CheckCombatStateAndStop(bool hint)
 	; No Aggro(Captive) 모드에서는 faction 설정으로 공격이 차단되므로
 	; 전투 감지로 인한 중단을 건너뛴다. (초기 버전의 락업 방지 테스트를 위함)
 	if bCaptive
-		Debug.Trace("AutoWalk: CheckCombatStateAndStop(): not going to stop because use selected 'No Aggro' mode", 1)
+		Debug.Trace("AutoWalk: CheckCombatStateAndStop(): not going to stop because user selected 'No Aggro' mode", 1)
 		return
 	endif
 	Debug.Trace("AutoWalk: CheckCombatStateAndStop(): bCombatWarning=" + bCombatWarning + ", bWalking=" + bWalking + ", state=" + GetState(), 1)
@@ -536,6 +568,8 @@ endFunction
 function BeginNewWalkGeneration()
 	WalkGeneration += 1
 	bWalkingReady = false
+	; 모니터 로그(t=... gen=...)를 걷기 세대별로 묶어 분석할 수 있도록 전달한다.
+	AWR_JitterMonitor.iWalkGeneration = WalkGeneration
 	Debug.Trace("AutoWalk: BeginNewWalkGeneration(): generation=" + WalkGeneration, 1)
 endFunction
 
@@ -599,6 +633,21 @@ event OnTimer(int _timer)
 			StartTimer(arrivalCheckInterval, TimerCheckArrival)
 		endif
 
+	elseif _timer == TimerStoppingWatchdog
+		; STOPPING에서 MorsAW_Scene.Stop() 이후 scene.OnEnd/SceneStopped가 끝내 오지 않아
+		; 플레이어가 ReservePlayer 상태로 락업되는 것을 막는 안전망.
+		; 정상 도착 시에는 STOPPING.SceneStopped가 이 타이머를 취소한다.
+		if GetState() == "STOPPING"
+			Debug.Trace("AutoWalk: OnTimer: STOPPING watchdog fired after " + StoppingWatchdogTimeout + "s without SceneStopped. Scene.IsPlaying=" + MorsAW_Scene.IsPlaying() + ". Forcing player release.", 1)
+			Debug.Notification("AutoWalk: DEBUG: STOPPING watchdog - forcing player release.")
+			if MorsAW_Scene.IsPlaying()
+				MorsAW_Scene.Stop()
+			endif
+			ReleasePlayer()
+			GoToState("STOPPED")
+		else
+			Debug.Trace("AutoWalk: OnTimer: STOPPING watchdog fired but state is " + GetState() + ". Ignoring.", 1)
+		endif
 	else
 		Debug.Trace("AutoWalk: OnTimer: Unknown timer ID=" + _timer, 1)
 	endIf
@@ -689,6 +738,16 @@ state WALKING
 		; WALKING 진입 시 필요한 초기화가 다 끝난 시점에만 ready를 True로 올린다.
 		; 이 줄 이전에 도착하는 SceneStopped 이벤트는 IsStaleOrPrematureWalkingEvent()에서 걸러진다.
 		bWalkingReady = true
+		; 걸음이 정상적으로 시작되었으므로 출발 실패 재시도 카운터를 초기화한다.
+		; (속도 변경 등으로 RESTARTING을 반복하더라도 카운터가 누적되지 않게 하여
+		;  계속 walking 중인데도 giving up으로 잘못 멈추는 것을 방지한다.)
+		iSceneStartRetry = 0
+		; 목적지 Z 보정용 도착 타이머를 유일하게 확정되는 시점인 여기서 건다.
+		; (UpdateCustomDestination 이벤트가 bWalking=true 이전에 도착하면 line 860의
+		;  if bWalking 가드 때문에 타이머가 잡히지 않아 ReRequestGroundZ()가 영영
+		;  불리지 않는 문제를 방지한다.)
+		CancelTimer(TimerCheckArrival)
+		StartTimer(arrivalCheckInterval, TimerCheckArrival)
 	EndEvent
 
 	; WALKING 상태에서는 scene.OnBegin 이벤트가 발생하지 않음.
@@ -728,7 +787,12 @@ state WALKING
 				BeginNewWalkGeneration()
 				GoToState("STARTING")
 			else
-				Debug.trace("AutoWalk: SceneStopped(WALKING): scene died at start, giving up after " + iSceneStartRetry + " retries.", 1)
+				Debug.trace("AutoWalk: SceneStopped(WALKING): scene died at start, giving up after " + iSceneStartRetry + " retries. CombatState=" + PlayerRef.GetCombatState() + ", IsInCombat=" + PlayerRef.IsInCombat() + ".", 1)
+				if PlayerRef.IsInCombat()
+					; OnCombatStateChange 이벤트보다 Scene이 먼저 멈출 수 있다. 그런데 씬만 멈추고 이벤트가 아예 안올 수도 있나?
+					; CheckCombatStateAndStop(True)
+					Debug.Notification("AutoWalk: DEBUG: combat state change without OnCombatStateChanged event.")
+				endif
 				GoToState("STOPPING")
 			endIf
 			return
@@ -757,6 +821,7 @@ state STOPPING
 	Debug.trace("AutoWalk: OnBeginState(STOPPING)", 1)
 	Debug.trace("AutoWalk: OnBeginState(STOPPING): Canceling Timer...", 1)
 	CancelTimer(TimerCheckArrival)
+	CancelTimer(TimerStoppingWatchdog)
 	ThreatDetectorScript.CancelCombatClearWait()
 	
 	AWR_JitterMonitor.CleanupAfterWalking()
@@ -764,6 +829,8 @@ state STOPPING
 	if MorsAW_Scene.IsPlaying()
 		Debug.trace("AutoWalk: OnBeginState(STOPPING): Calling MorsAW_Scene.Stop()...", 1)
 			MorsAW_Scene.Stop()
+			; scene.OnEnd/SceneStopped가 끝내 오지 않는 경우 플레이어 락업을 막는 워치독.
+			StartTimer(StoppingWatchdogTimeout, TimerStoppingWatchdog)
 		else
 		Debug.trace("AutoWalk: OnBeginState(STOPPING): Changing state to STOPPED...", 1)
 			ReleasePlayer()
@@ -777,6 +844,7 @@ state STOPPING
 	; NOTE: We must rely on custom event SceneStopped send from within the OnEnd handler to introduce additional delay without using a timer. The delay is needed for the Scene to have time to stop completely before we use Scene.IsPlaying() which would otherwise still return True!
 	event Mors:AutoWalk.SceneStopped(Mors:AutoWalk _sender, Var[] _args)
 		Debug.trace("AutoWalk: SceneStopped(STOPPING)", 1)
+		CancelTimer(TimerStoppingWatchdog)
 		ReleasePlayer()
 		GoToState("STOPPED")
 	endEvent

@@ -83,17 +83,46 @@ struct MonitorResult
 endStruct
 
 float fFootstepCheckDuration = 2.0 const
-float fExpectedWalkFootstepRate = 0.21 const	; 초당 걷기 발자국 수 (실제 관찰된 값은 0.7~0.9, IsRunning=False)
-float fExpectedFastWalkFootstepRate = 0.36 const ; 초당 빠른 걷기 발자국 수 (실제 관찰된 값은 1.2~1.2, IsRunning=False)
-float fExpectedJogFootstepRate = 0.48 const ; 초당 Jogging 발자국 수 (실제 관찰된 값은 1.6, IsRunning=False)
-float fExpectedRunFootstepRate = 0.44 const	; 초당 뛰기 발자국 수 (실제 관찰된 값은 1.5, IsRunning=True)
+; 아래 관측값은 Mors/jitter_log 분석 결과 (2026-10). 이동평균 창(12샘플) 기준 한쪽 발 초당 발자국 수.
+; 걷기/빠른걷기/조깅은 좁은 길에서 감속하면 정상 주행 중에도 0.3~0.6까지 떨어지므로 기존 값을 유지한다.
+float fExpectedWalkFootstepRate = 0.21 const	; 초당 걷기 발자국 수 (관측: 정상 0.73~0.96, 출발 직후 0.29까지, IsRunning=False)
+float fExpectedFastWalkFootstepRate = 0.36 const ; 초당 빠른 걷기 발자국 수 (관측: 정상 0.95~1.30, 감속 시 0.42까지, IsRunning=False)
+float fExpectedJogFootstepRate = 0.48 const ; 초당 Jogging 발자국 수 (관측: 정상 1.41~1.82, 감속 시 0.56까지, IsRunning=False)
+float fExpectedRunFootstepRate = 0.75 const	; 초당 뛰기 발자국 수 (관측: 정상 0.96~1.71, 걷기-뛰기 반복/회전 댄스 0.5~1.2, IsRunning=True)
+
+; 정상 주행 시 초당 이동 거리 (관측: 걷기 80~100, 빠른걷기 110~128, 조깅 230~290, 달리기 330~375)
+float fExpectedWalkDistancePerSec = 85.0 const
+float fExpectedFastWalkDistancePerSec = 115.0 const
+float fExpectedJogDistancePerSec = 255.0 const
+float fExpectedRunDistancePerSec = 360.0 const
 
 float fJitterSpeedThreshold = 15.0 const ; TODO: 관측값 확보(걷기 75, 뛰기 320)
-float fJitterYawThreshold = 70.0 const ; TODO: 초당 회전 각으로 정의하고 로직 구성, 관측값 확보
-float fJitterDistanceThreshold = 10.0 const ; TODO: 초당 이동 거리로 정의하고 로직 구성, 관측값 확보 
+; 제자리 회전 댄스 판정용 초당 회전각. (관측: 정상 주행 최대 73°/s(출발 직후 정렬), 회전 댄스 94~205°/s)
+float fJitterYawThreshold = 90.0 const
+float fSpinMaxDistanceRatio = 0.4 const ; 회전 댄스: 초당 이동 거리가 기대값의 이 비율 미만일 때만 판정
+float fJitterDistanceThreshold = 10.0 const ; 애니속도 0일 때 제자리에 멈춰 있다고 판단하는 초당 이동 거리
+
+; 걷기-뛰기 반복(Run 모드에서 IsRunning이 계속 False) 판정.
+; 관측: 정상 달리기는 회전 중에도 AvgRunModeMismatch<=0.92이면서 이동 거리 >=212/s,
+;       걷기-뛰기 반복/절뚝임은 AvgRunModeMismatch 0.75~1.0이면서 이동 거리 60~130/s.
+float fRunModeMismatchThreshold = 0.75 const
+float fRunModeMismatchMaxDistanceRatio = 0.5 const ; 기대 달리기 이동 거리의 이 비율 미만일 때만 판정 (360 * 0.5 = 180)
+
+; 단일 샘플 즉시 판정 (이동평균 창이 찰 때까지 기다리지 않는다).
+; 관측: 정상 보행은 샘플(약 0.65초)당 발자국 0~2개, 비교대(같은 발 연속) 0~1회.
+;       회전 댄스/진동은 샘플당 발자국 5~19개, 같은 발 연속 3~19회.
+float fFootstepBurstRatePerSec = 6.0 const ; 초당 발자국(좌+우) 이 이상이면 발자국 폭주 (정상 최대 약 3.4)
+int iFootstepBurstMinCount = 4 const
+int iLimpBurstCount = 3 const ; 한 샘플 안의 같은 발 연속 횟수
+
+; 이동평균 창이 다 차기 전(출발 직후, ResetPathing 직후) 조기 판정.
+int iEarlyCheckMinSamples = 5 const
+float fEarlyLimpThreshold = 0.5 const ; 조기 판정용 AvgLimpCount 임계값 (정상 출발 시 0~0.08)
 
 float fMonitorInterval = 0.4 const
-int iSampleHistorySize = 12 const ; 이동평균을 구하기 위한 샘플 개수 (0.4초 * 12 = 4.8초)
+; 이동평균을 구하기 위한 샘플 개수. 타이머는 0.4초지만 매 틱마다 네이티브 호출 대기가 더해져
+; 실제 샘플 간격은 약 0.65초다. (0.65초 * 12 = 약 8초)
+int iSampleHistorySize = 12 const
 
 ; 샘플링 및 상태 추적 변수
 float lastPositionX = 0.0
@@ -107,9 +136,18 @@ int currentSampleLeftFootsteps = 0
 int currentSampleRightFootsteps = 0
 int currentNotAlternatingCount = 0
 string lastFootstep = ""
-float lastFootstepTime = 0.0
 int totalFootstepCount = 0
 float fMonitorStartTime = 0.0
+; CollectSample()이 샘플을 버리는 경우(타이머 지연)에도 발자국 폭주는 감지해야 하므로 여기에 기록해 둔다.
+bool bFootstepBurstDetected = false
+
+; 로그 정렬용. AutoWalk.BeginNewWalkGeneration()이 걷기 세대가 바뀔 때마다 갱신한다.
+int property iWalkGeneration = 0 auto hidden
+; 이번 모니터 틱의 로그 태그("t=... gen=..."). ExecuteSample() 시작 시 갱신되며, 그 틱 안의 로그가 같이 쓴다.
+string sTickStamp = ""
+; CollectSample()이 계산한 마지막 샘플의 구간 길이/높이 변화. ([SAMPLE] 로그용, MonitorData 구조체는 세이브 호환을 위해 건드리지 않는다)
+float fLastSampleDeltaTime = 0.0
+float fLastSampleDeltaZ = 0.0
 
 ; 이동평균 보관용 순환 배열 및 인덱스
 MonitorData[] sampleHistory
@@ -277,7 +315,6 @@ function CheckEncumbranceState()
 	endif
 EndFunction
 
-bool restoreWeaponDrawnState = false
 function _ChangeWalkSpeed(int newSpeed)
 	if AutoWalkScript.WalkSpeed != newSpeed
 		Debug.Trace("AutoWalk: ChangeWalkSpeed(): Changing WalkSpeed from " + AutoWalkScript.WalkSpeed + " to " + newSpeed, 1)
@@ -355,14 +392,61 @@ Function PrepareForWalking()
 	if bUseAnimationFootstepCheck == false
 		ResetFootstepCheckResults()
 	endif
+
+	; 소파/의자에 앉은 채로 자동이동을 시작하면, 게임이 플레이어를 강제로 일어나게 해도
+	; 앉을 때 뜬 HUD 프롬프트("T) WAIT")가 갱신되지 않아 화면에 그대로 남는다.
+	; 출발 전에 furniture를 Activate해 "정상적으로 일어나기(exit furniture)"를 수행하여
+	; 프롬프트를 확실히 지운다. (furniture를 Activate하는 것이 게임의 exit 동작이다.)
+	ObjectReference sittingFurniture = PlayerRef.GetFurnitureReference()
+	if sittingFurniture != None || PlayerRef.GetSitState() != 0
+		Debug.Trace("AutoWalk: PrepareForWalking(): Player is seated (furniture=" + sittingFurniture + ", sitState=" + PlayerRef.GetSitState() + "). Forcing get-up.", 1)
+		if sittingFurniture != None
+			sittingFurniture.Activate(PlayerRef)
+		endif
+		; 대기 메뉴가 열려 있으면 함께 닫는다.
+		if UI.IsMenuOpen("SleepWaitMenu")
+			UI.CloseMenu("SleepWaitMenu")
+		endif
+		; 완전히 일어날 때까지(최대 5초) 기다린 뒤 길찾기를 시작한다.
+		; 일어나기 전에 AI 이동(SetPlayerAIDriven)을 시작하면 일어나기가 멈춰
+		; 제자리 걸음(지터)이 발생하고 ResetPathing이 반복된다.
+		int iGetUpWait = 0
+		while (PlayerRef.GetSitState() != 0 || PlayerRef.GetFurnitureReference() != None) && iGetUpWait < 50
+			Utility.Wait(0.1)
+			iGetUpWait += 1
+		endWhile
+		Debug.Trace("AutoWalk: PrepareForWalking(): After get-up: sitState=" + PlayerRef.GetSitState() + ", furniture=" + PlayerRef.GetFurnitureReference() + ", waited=" + (iGetUpWait * 0.1) + "s", 1)
+	endif
+
+	; True Third Person(F4SE, nexus 109159) 등 무기를 항상 relaxed 상태로 유지하는 모드에서는
+	; 걷기 시작 시 무기가 drawn 상태이면 Travel 패키지가 출발하지 못하고 제자리 걸음(걷기 루프)이
+	; 발생한다. 출발 전에 RaiderSheath idle로 무기를 강제로 sheath(holster) 상태로 전환한다.
+	if PlayerRef.IsWeaponDrawn()
+		; Fallout4.esm의 RaiderSheath idle (무기 집어넣기)
+		Idle sheatheIdle = Game.GetForm(0x00017ADD) as Idle
+		if sheatheIdle
+			Debug.Trace("AutoWalk: PrepareForWalking(): Weapon drawn at start. Forcing sheathe via RaiderSheath idle.", 1)
+			PlayerRef.PlayIdle(sheatheIdle)
+			; sheath 애니메이션이 끝나 IsWeaponDrawn이 false가 될 때까지 (최대 1초) 대기한다.
+			int iSheatheWait = 0
+			while PlayerRef.IsWeaponDrawn() && iSheatheWait < 10
+				Utility.Wait(0.1)
+				iSheatheWait += 1
+			endWhile
+			Debug.Trace("AutoWalk: PrepareForWalking(): After sheathe: IsWeaponDrawn=" + PlayerRef.IsWeaponDrawn(), 1)
+		endif
+	endif
 	
 	; 발자국 이벤트가 지원되면 jitter 감지를 더 안정적으로 할 수 있다.
 	; 지원되지 않으면 다른 통계치에만 의존해야 한다. 
-	; 발자국 이벤트가 지원되지 않는 불리한 상황이라면 걷기 시작시 카메라 동기화.
+	; 발자국 이벤트가 지원되지 않는 불리한 상황이라면 걷기 시작시 카메라를 정렬한다.
+	; NOTE: 예전에는 PlayerRef.DrawWeapon()으로 무기 드로우 애니메이션을 이용해 카메라와
+	;       플레이어를 목적지 방향으로 정렬했지만, True Third Person(F4SE, nexus 109159)
+	;       처럼 weapon draw 상태에서도 카메라를 자유롭게 돌릴 수 있게 하는 모드가 등장했다. 그래서 항상 1인칭으로 강제 전환해
+	;       정렬한 뒤, TIMER_RESTORE_3RD_PERSON(2초)으로 3인칭으로 복귀한다.
 	if !AreAllFootstepChecksDone() || !IsFootstepSupported(0) || !IsFootstepSupported(1) || !IsFootstepSupported(2) || !IsFootstepSupported(3)
-		if GardenOfEden.Is3rdPersonVisible() && !PlayerRef.IsWeaponDrawn()
-			restoreWeaponDrawnState = true
-			PlayerRef.DrawWeapon()
+		if GardenOfEden.Is3rdPersonVisible()
+			Game.ForceFirstPerson()
 			StartTimer(2.0, TIMER_RESTORE_3RD_PERSON)
 		endif
 	endif
@@ -430,6 +514,9 @@ Function CleanupAfterWalking()
 		return
 	endif
 
+	; 정리 도중 Utility.Wait 등으로 스크립트 락이 풀리면, 이미 큐에 들어가 있던 타이머 이벤트가 끼어들어
+	; ResetPathing()을 호출할 수 있다. 그래서 정리를 시작하는 즉시 내려서 ResetPathing()의 가드가 막도록 한다.
+	bIsPreparedForWalking = false
 	CancelTimer(TIMER_MONITOR_JITTER)
 	CancelTimer(TIMER_RESTORE_WALK_SPEED)
 	CancelTimer(TIMER_RESTORE_3RD_PERSON)
@@ -491,7 +578,7 @@ Function StartMonitoring()
 	; CancelTimer(TIMER_RESTORE_WALK_SPEED)
 	; CancelTimer(TIMER_RESTORE_3RD_PERSON)
 	StartTimer(fMonitorInterval, TIMER_MONITOR_JITTER)
-	Debug.Trace("AutoWalk: [MONITOR] Jitter & Footstep Monitoring Started.", 1)
+	Debug.Trace("AutoWalk: [MONITOR] " + _Stamp() + " Jitter & Footstep Monitoring Started.", 1)
 EndFunction
 
 Function StopMonitoring()
@@ -503,7 +590,7 @@ Function StopMonitoring()
 	if totalTime > 0.0
 		avgStepRate = totalFootstepCount / totalTime
 	endif
-	Debug.Trace("AutoWalk: [MONITOR] Stopped. Total Walking Time: " + totalTime + "s, Total Steps: " + totalFootstepCount + ", Avg Steps/Sec: " + avgStepRate, 1)
+	Debug.Trace("AutoWalk: [MONITOR] " + _Stamp() + " Stopped. Total Walking Time: " + totalTime + "s, Total Steps: " + totalFootstepCount + ", Avg Steps/Sec: " + avgStepRate, 1)
 EndFunction
 
 Function ResetFootstepCheckPhase()
@@ -511,10 +598,17 @@ Function ResetFootstepCheckPhase()
 	fFootstepCheckStartTime = 0.0
 EndFunction
 
-Event OnAnimationEvent(ObjectReference akSource, string asEventName)
-	float currentTime = Utility.GetCurrentRealTime()
-	float timeSinceLastStep = currentTime - lastFootstepTime
+; 로그 정렬용 공통 태그. t는 MonitorData.sampleTime과 같은 시계(Utility.GetCurrentRealTime)다.
+; Papyrus 로그 헤더 시각은 초 단위라 같은 초 안의 샘플/감지/ResetPathing/마크 순서를 알 수 없어서 붙인다.
+string Function _Stamp()
+	return "t=" + Utility.GetCurrentRealTime() + " gen=" + iWalkGeneration
+EndFunction
 
+; 이 이벤트는 같은 스크립트 락을 OnTimer(지터 모니터)와 공유한다. 진동 지터 중에는 FootRight가 초당 수십 번
+; 들어와 호출이 150개 넘게 대기열에 쌓이고(vibrate_in_elevator_corner.log의 스택 덤프), 그 사이 모니터 타이머가
+; 수 초씩 밀려 샘플이 전부 버려졌다. 그래서 여기서는 네이티브 호출(Utility.GetCurrentRealTime 등) 없이
+; 카운터만 올린다.
+Event OnAnimationEvent(ObjectReference akSource, string asEventName)
 	bool bIsAlternating = true
 	if lastFootstep == asEventName
 		bIsAlternating = false
@@ -529,10 +623,8 @@ Event OnAnimationEvent(ObjectReference akSource, string asEventName)
 
 	totalFootstepCount += 1
 	lastFootstep = asEventName
-	lastFootstepTime = currentTime
 
 	; Debug.Trace("AutoWalk: [FOOTSTEP] Event=" + asEventName + \
-	; 			" | DeltaTime=" + timeSinceLastStep + "s" + \
 	; 			" | Alternating=" + bIsAlternating + \
 	; 			" | LeftSteps=" + currentSampleLeftFootsteps + \
 	; 			" | RightSteps=" + currentSampleRightFootsteps + \
@@ -551,9 +643,12 @@ int EXECUTE_SAMPLE_RESULT_FOOTSTEP_CHECKS_COMPLETE = 4 const
 ; 경우가 많다. 그래서 여기서는 현재 sampleHistory 링버퍼(최근 iSampleHistorySize개 원시 샘플)를
 ; 오래된 것부터 순서대로 통째로 덤프해서, 나중에 로그만 보고도 그 순간의 개별 발자국/애니속도
 ; 변화를 재구성할 수 있게 한다.
+; NOTE: 이 함수는 이 스크립트의 락을 기다리므로 발자국 이벤트 폭주 중에는 크게 늦게 실행될 수 있다.
+;       사용자가 실제로 키를 누른 시각은 AutoWalk.OnControlDown()의 [JITTER-MARK-KEY] 로그를 기준으로 삼는다.
+;       매 틱 [SAMPLE] 로그가 남으므로, 아래 덤프는 그 로그를 못 쓸 때를 위한 보조 자료다.
 function MarkJitterObserved()
 	Debug.Notification("AutoWalk: Jitter mark recorded.")
-	Debug.Trace("AutoWalk: [JITTER-MARK] ===== User-observed jitter ===== WalkSpeed=" + AutoWalkScript.WalkSpeed + \
+	Debug.Trace("AutoWalk: [JITTER-MARK] " + _Stamp() + " ===== User-observed jitter ===== WalkSpeed=" + AutoWalkScript.WalkSpeed + \
 				", IsSneaking=" + PlayerRef.IsSneaking() + ", IsRunning=" + PlayerRef.IsRunning() + \
 				", bOverEncumbered=" + bOverEncumbered + ", iFootstepCheckPhase=" + iFootstepCheckPhase + \
 				", validSampleCount=" + validSampleCount, 1)
@@ -630,7 +725,35 @@ MonitorResult Function ExecuteSample(int walkSpeed, bool bIsSneaking, bool bIsRu
 		iLastCheckedWalkSpeed = walkSpeed
 	endif
 
+	sTickStamp = _Stamp()
 	MonitorData currentSample = CollectSample()
+	if currentSample != None
+		; 매 틱 원시 샘플 1줄. [JITTER] 라인은 이동평균이라 원래 값을 되살릴 수 없어서, 조기/단일 샘플 판정 규칙을
+		; 정상 주행 데이터로 검증하려면 이 로그가 필요하다. 이동평균은 분석 시 이 값들로 다시 계산할 수 있다.
+		Debug.Trace("AutoWalk: [SAMPLE] t=" + currentSample.sampleTime + " gen=" + iWalkGeneration + \
+					" dt=" + fLastSampleDeltaTime + \
+					" dist=" + currentSample.distance + \
+					" dZ=" + fLastSampleDeltaZ + \
+					" yaw=" + currentSample.yawDelta + \
+					" anim=" + currentSample.animSpeed + \
+					" L=" + currentSample.footstepsLeft + \
+					" R=" + currentSample.footstepsRight + \
+					" limp=" + currentSample.limpCount + \
+					" run=" + bIsRunning + \
+					" ws=" + walkSpeed + \
+					" sneak=" + bIsSneaking + \
+					" phase=" + iFootstepCheckPhase, 1)
+	endif
+	; 발자국 폭주/같은 발 연속은 이동평균 창을 기다리지 않고 즉시 판정한다.
+	; 타이머 지연으로 샘플이 버려진 경우(currentSample == None)에도 CollectSample()이 판정해 두었으므로 먼저 확인한다.
+	if bFootstepBurstDetected
+		bFootstepBurstDetected = false
+		if bIsSneaking == false
+			Debug.Notification("AutoWalk: DEBUG: Jittering detected!: footstep burst")
+			result.resultCode = EXECUTE_SAMPLE_RESULT_JITTER_DETECTED
+			return result
+		endif
+	endif
 	if currentSample == None
 		return result
 	endif
@@ -672,6 +795,15 @@ MonitorResult Function ExecuteSample(int walkSpeed, bool bIsSneaking, bool bIsRu
 
 	if validSampleCount < iSampleHistorySize
 		;Debug.Trace("AutoWalk: [MONITOR] Not enough samples for moving average. Current count: " + validSampleCount + ", required: " + iSampleHistorySize, 1)
+		; 출발 직후/ResetPathing 직후에는 창이 차기까지 약 8초가 걸리는데, 회전 댄스는 출발 몇 초 안에 시작된다.
+		; (dancing_rotating.log: 사용자가 지터를 표시한 시점에 샘플 4개) 그래서 정상 출발에서는 나오지 않는
+		; 같은 발 연속만 조기 판정한다. 회전/이동 거리/RunModeMismatch는 출발 직후 정렬·가속 구간과 구분이 안 되므로 쓰지 않는다.
+		if validSampleCount >= iEarlyCheckMinSamples && bIsSneaking == false && avgLimpCount > fEarlyLimpThreshold
+			Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Detected potential jittering early due to excessive non-alternating footsteps. samples=" + validSampleCount + \
+						", AvgLimpCount=" + avgLimpCount + ", sumLeftFootsteps=" + sumLeftFootsteps + ", sumRightFootsteps=" + sumRightFootsteps, 1)
+			result.resultCode = EXECUTE_SAMPLE_RESULT_JITTER_DETECTED
+			return result
+		endif
 		return result
 	endif
 
@@ -695,7 +827,7 @@ MonitorResult Function ExecuteSample(int walkSpeed, bool bIsSneaking, bool bIsRu
 		; Use total traveled distance over the whole window rather than summing per-sample speeds again.
 	endif
 
-	Debug.Trace("AutoWalk: [JITTER] samples=" + validSampleCount + \
+	Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " samples=" + validSampleCount + \
 				" | AvgAnimSpeed=" + avgAnimSpeed + \
 				" | YawDeltaPerSec=" + yawDeltaPerSec + \
 				" | DistancePerSec=" + distancePerSec + \
@@ -719,7 +851,7 @@ MonitorResult Function ExecuteSample(int walkSpeed, bool bIsSneaking, bool bIsRu
 	; WalkSpeed 0~3 모두 발자국 이벤트 체크
 	if bIsSupportedAnim
 		if rightRatePerSec == 0.0 || leftRatePerSec == 0.0
-			Debug.Trace("AutoWalk: [JITTER] Detected potential jittering due to zero footstep events. LeftRatePerSec=" + \
+			Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Detected potential jittering due to zero footstep events. LeftRatePerSec=" + \
 			 			leftRatePerSec + ", RightRatePerSec=" + rightRatePerSec + \
 						", sumLeftFootsteps=" + sumLeftFootsteps + ", sumRightFootsteps=" + sumRightFootsteps, 1)
 			result.resultCode = EXECUTE_SAMPLE_RESULT_JITTER_DETECTED
@@ -727,14 +859,14 @@ MonitorResult Function ExecuteSample(int walkSpeed, bool bIsSneaking, bool bIsRu
 		endif
 
 		if avgLimpCount > 0.3
-			Debug.Trace("AutoWalk: [JITTER] Detected potential jittering due to excessive non-alternating footsteps. AvgLimpCount=" + avgLimpCount + \
+			Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Detected potential jittering due to excessive non-alternating footsteps. AvgLimpCount=" + avgLimpCount + \
 						", sumLeftFootsteps=" + sumLeftFootsteps + ", sumRightFootsteps=" + sumRightFootsteps, 1)
 			result.resultCode = EXECUTE_SAMPLE_RESULT_JITTER_DETECTED
 			return result
 		endif
 
 		if (leftRatePerSec < minExpectedFootstepRate || rightRatePerSec < minExpectedFootstepRate)
-			Debug.Trace("AutoWalk: [JITTER] Detected potential jittering due to insufficient footstep events. LeftRatePerSec=" + \
+			Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Detected potential jittering due to insufficient footstep events. LeftRatePerSec=" + \
 			 			leftRatePerSec + ", RightRatePerSec=" + rightRatePerSec + \
 						", sumLeftFootsteps=" + sumLeftFootsteps + ", sumRightFootsteps=" + sumRightFootsteps, 1)
 			result.resultCode = EXECUTE_SAMPLE_RESULT_JITTER_DETECTED
@@ -753,7 +885,7 @@ MonitorResult Function ExecuteSample(int walkSpeed, bool bIsSneaking, bool bIsRu
 		endif
 
 		if ratio < 0.4 && (leftRatePerSec > 0.0 || rightRatePerSec > 0.0)
-			Debug.Trace("AutoWalk: [JITTER] Detected potential jittering due to uneven footstep events. LeftRatePerSec=" + \
+			Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Detected potential jittering due to uneven footstep events. LeftRatePerSec=" + \
 						 leftRatePerSec + ", RightRatePerSec=" + rightRatePerSec + ", ratio=" + ratio, 1)
 			result.resultCode = EXECUTE_SAMPLE_RESULT_JITTER_DETECTED
 			return result
@@ -762,14 +894,14 @@ MonitorResult Function ExecuteSample(int walkSpeed, bool bIsSneaking, bool bIsRu
 		if iFootstepCheckPhase > 0
 			; 지원여부를 알기 전인 진단 단계부터 footstep이 0이 나온다면 일단 ResetPathing을 해본다.
 			if rightRatePerSec == 0.0 || leftRatePerSec == 0.0
-				Debug.Trace("AutoWalk: [JITTER] Detected potential jittering while checking footstep capabilities. LeftRatePerSec=" + \
+				Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Detected potential jittering while checking footstep capabilities. LeftRatePerSec=" + \
 							leftRatePerSec + ", RightRatePerSec=" + rightRatePerSec + \
 							", sumLeftFootsteps=" + sumLeftFootsteps + ", sumRightFootsteps=" + sumRightFootsteps, 1)
 				result.resultCode = EXECUTE_SAMPLE_RESULT_JITTER_DETECTED
 				return result
 			endif
 			if avgLimpCount > 0.25
-				Debug.Trace("AutoWalk: [JITTER] Detected potential jittering while checking footstep capabilities due to excessive non-alternating footsteps. AvgLimpCount=" + avgLimpCount + \
+				Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Detected potential jittering while checking footstep capabilities due to excessive non-alternating footsteps. AvgLimpCount=" + avgLimpCount + \
 							", sumLeftFootsteps=" + sumLeftFootsteps + ", sumRightFootsteps=" + sumRightFootsteps, 1)
 				result.resultCode = EXECUTE_SAMPLE_RESULT_JITTER_DETECTED
 				return result
@@ -786,33 +918,42 @@ MonitorResult Function ExecuteSample(int walkSpeed, bool bIsSneaking, bool bIsRu
 		elseif walkSpeedRatio > 2.0
 			jitterCase = 2
 		endif
+	else
+		; avgAnimSpeed == 0 (걷기 애니메이션이 전혀 재생되지 않음): distancePerSec/absoluteAnimSpeed
+		; 비율을 계산할 수 없어 기존 로직에서는 이 경우가 통째로 무시됐다. 그런데 애니속도가 0인데
+		; 실제로도 거의 이동하지 않는다면(제자리에 멈춰 섬) 걷기가 진행되지 않는 지터 상태다.
+		; 이 경우를 명시적으로 감지한다. (fJitterDistanceThreshold는 "초당 이동 거리" 임계값으로,
+		; 위 비율 방식이 다루지 못하는 이 케이스를 위해 존재한다. TODO: 데이터 수집 후 튜닝)
+		if distancePerSec < fJitterDistanceThreshold
+			jitterCase = 3
+		endif
 	endif
 
-	; TODO: runmode mismatch 유용?
-	; if avgRunModeMismatch > 0.9
-	; 	jitterCase = 6 ; run mode mismatch detected
-	; endif
+	; 아래 두 케이스는 발자국 이벤트 지원 여부와 무관하게 판정한다.
+	float expectedDistancePerSec = GetExpectedDistancePerSec(walkSpeed)
 
-	; TODO: 학습데이터 확보된 경우 좀더 엄격한 체크
+	; case 4: 걷기-뛰기 반복 / 절뚝임. Run 모드(WalkSpeed 3)인데 IsRunning이 거의 계속 False이고 달리기 속도의
+	; 절반도 못 낸다. 애니속도와 실제 이동 거리의 비율은 정상(0.7 안팎)이라 case 1/2로는 잡히지 않는다.
+	; (walk_run_loop*.log, diamond_city-uss_rip_tide.log, dancing_rotating.log)
+	if jitterCase == 0 && GetExpectedRunning(walkSpeed)
+		if avgRunModeMismatch >= fRunModeMismatchThreshold && distancePerSec < expectedDistancePerSec * fRunModeMismatchMaxDistanceRatio
+			jitterCase = 4
+		endif
+	endif
 
-
-	; TODO: unusual yaw change detection
-	; if avgYawDelta > JitterYawThreshold
-	; 	jitteringCase = 4 ; unusual yaw change detected
-	; endif
-
-	; if avgDistance < JitterDistanceThreshold
-	; 	jitteringCase = 5 ; actual distance moved is too small
-	; endif
+	; case 5: 제자리 회전 댄스. 계속 돌기만 하고 앞으로 나아가지 못한다. (crazy_dancing_rotating.log, dancing_rotating.log)
+	if jitterCase == 0 && yawDeltaPerSec >= fJitterYawThreshold && distancePerSec < expectedDistancePerSec * fSpinMaxDistanceRatio
+		jitterCase = 5
+	endif
 
 	if jitterCase > 0
 		if bIsSneaking == false
-			Debug.Trace("AutoWalk: [JITTER] Detected potential jittering. jitterCase=" + jitterCase + ", LeftRatePerSec=" + leftRatePerSec + ", RightRatePerSec=" + rightRatePerSec + ", DistancePerSec=" + distancePerSec + ", YawDeltaPerSec=" + yawDeltaPerSec + ", AvgLimpCount=" + avgLimpCount, 1)
-			Debug.Notification("AutoWalk: Jittering detected!: case " + jitterCase)
+			Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Detected potential jittering. jitterCase=" + jitterCase + ", LeftRatePerSec=" + leftRatePerSec + ", RightRatePerSec=" + rightRatePerSec + ", DistancePerSec=" + distancePerSec + ", YawDeltaPerSec=" + yawDeltaPerSec + ", AvgLimpCount=" + avgLimpCount + ", AvgRunModeMismatch=" + avgRunModeMismatch, 1)
+			Debug.Notification("AutoWalk: DEBUG: Jittering detected!: case " + jitterCase)
 			result.resultCode = EXECUTE_SAMPLE_RESULT_JITTER_DETECTED
 			return result
 		else
-			Debug.Trace("AutoWalk: [JITTER] Detected potential jittering, but player is sneaking. not supported yet. jitterCase=" + jitterCase + ", LeftRatePerSec=" + leftRatePerSec + ", RightRatePerSec=" + rightRatePerSec + ", DistancePerSec=" + distancePerSec + ", YawDeltaPerSec=" + yawDeltaPerSec, 1)
+			Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Detected potential jittering, but player is sneaking. not supported yet. jitterCase=" + jitterCase + ", LeftRatePerSec=" + leftRatePerSec + ", RightRatePerSec=" + rightRatePerSec + ", DistancePerSec=" + distancePerSec + ", YawDeltaPerSec=" + yawDeltaPerSec, 1)
 		endif
 	endif
 
@@ -857,6 +998,19 @@ float Function GetExpectedFootstepRate(int walkSpeed)
 		return fExpectedJogFootstepRate
 	elseif walkSpeed == 3
 		return fExpectedRunFootstepRate
+	endif
+	return 0.0
+EndFunction
+
+float Function GetExpectedDistancePerSec(int walkSpeed)
+	if walkSpeed == 0
+		return fExpectedWalkDistancePerSec
+	elseif walkSpeed == 1
+		return fExpectedFastWalkDistancePerSec
+	elseif walkSpeed == 2
+		return fExpectedJogDistancePerSec
+	elseif walkSpeed == 3
+		return fExpectedRunDistancePerSec
 	endif
 	return 0.0
 EndFunction
@@ -982,10 +1136,10 @@ EndFunction
 Function ResetFootstepCounters()
 	totalFootstepCount = 0
 	lastFootstep = ""
-	lastFootstepTime = 0.0
 	currentSampleLeftFootsteps = 0
 	currentSampleRightFootsteps = 0
 	currentNotAlternatingCount = 0
+	bFootstepBurstDetected = false
 	Debug.Trace("AutoWalk: [MONITOR] Footstep Counters Reset.", 1)
 EndFunction
 
@@ -1017,7 +1171,13 @@ MonitorData Function CollectSample()
 	float currentYaw = PlayerRef.GetAngleZ()
 
 	if deltaTime > fMonitorInterval * 3.0
-		Debug.Trace("AutoWalk: [MONITOR] Abnormal deltaTime detected: " + deltaTime + "s, resetting sample history.", 1)
+		float gapDX = currentX - lastPositionX
+		float gapDY = currentY - lastPositionY
+		Debug.Trace("AutoWalk: [MONITOR] " + sTickStamp + " Abnormal deltaTime detected: " + deltaTime + "s, discarding sample. dist=" + Math.sqrt(gapDX*gapDX + gapDY*gapDY) + \
+					", L=" + currentSampleLeftFootsteps + ", R=" + currentSampleRightFootsteps + ", limp=" + currentNotAlternatingCount, 1)
+		; 진동 지터의 발자국 이벤트 폭주가 타이머를 밀어낸 경우일 수 있으므로 버리기 전에 폭주 여부만 확인한다.
+		; 구간이 길어 같은 발 연속 횟수는 정상 보행에서도 쌓일 수 있으니 초당 발자국 수만 본다.
+		_CheckFootstepBurst(deltaTime, false)
 		lastPositionX = currentX
 		lastPositionY = currentY
 		lastPositionZ = currentZ
@@ -1036,6 +1196,8 @@ MonitorData Function CollectSample()
 	float deltaZ = currentZ - lastPositionZ
 	float actualDistance = Math.sqrt(deltaX*deltaX + deltaY*deltaY)
 	float actualSpeed = actualDistance / deltaTime
+	fLastSampleDeltaTime = deltaTime
+	fLastSampleDeltaZ = deltaZ
 
 	float yawDelta = _GetAngularDistance(currentYaw, lastPositionYaw)
 	float animSpeed = PlayerRef.GetAnimationVariableFloat("Speed")
@@ -1051,6 +1213,7 @@ MonitorData Function CollectSample()
 	sample.sampleTime = currentTime
 
 	;Debug.Trace("AutoWalk: [MONITOR] Sample Collected: distance=" + actualDistance + ", speed=" + actualSpeed + ", yawDelta=" + yawDelta + ", animSpeed=" + animSpeed + ", footstepsLeft=" + currentSampleLeftFootsteps + ", footstepsRight=" + currentSampleRightFootsteps + ", runModeMismatch=" + sample.runModeMismatch + ", limpCount=" + sample.limpCount, 1)
+	_CheckFootstepBurst(deltaTime, true)
 	currentSampleLeftFootsteps = 0
 	currentSampleRightFootsteps = 0
 	currentNotAlternatingCount = 0
@@ -1062,6 +1225,21 @@ MonitorData Function CollectSample()
 	lastSampleTime = currentTime
 
 	return sample
+EndFunction
+
+; 이번 샘플 구간에 쌓인 발자국 카운터로 발자국 폭주/같은 발 연속을 즉시 판정해 bFootstepBurstDetected에 기록한다.
+; 회전 댄스(한쪽 발만 샘플당 3~19회)와 진동(샘플당 14회)은 이동평균 창(약 8초)이 차기 전에 잡을 수 있다.
+; 발자국 이벤트를 지원하지 않는 애니메이션은 이벤트가 아예 오지 않으므로, 폭주가 관측됐다면 지원 여부와 무관하게 유효하다.
+Function _CheckFootstepBurst(float deltaTime, bool bCheckLimp)
+	int footsteps = currentSampleLeftFootsteps + currentSampleRightFootsteps
+	float footstepRate = footsteps as float / deltaTime
+	if footsteps >= iFootstepBurstMinCount && footstepRate >= fFootstepBurstRatePerSec
+		bFootstepBurstDetected = true
+		Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Footstep burst: footsteps=" + footsteps + " in " + deltaTime + "s (rate=" + footstepRate + "/s), LeftSteps=" + currentSampleLeftFootsteps + ", RightSteps=" + currentSampleRightFootsteps, 1)
+	elseif bCheckLimp && currentNotAlternatingCount >= iLimpBurstCount
+		bFootstepBurstDetected = true
+		Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Limp burst: NotAlternatingCount=" + currentNotAlternatingCount + " in " + deltaTime + "s, LeftSteps=" + currentSampleLeftFootsteps + ", RightSteps=" + currentSampleRightFootsteps, 1)
+	endif
 EndFunction
 
 ; FootstepCheckDuration 동안 minExpectedFootstepRate 이하로 떨어진 적이 없으면 footstep 이벤트를 지원하는 것으로 판단
@@ -1094,7 +1272,7 @@ var[] Function _CheckFootstep(float leftRatePerSec, float rightRatePerSec, float
 		result[0] = false; 체크 실패로 판단. 다음 타이머 틱에서 다시 체크하거나 ExecuteSample()에서 EXECUTE_SAMPLE_RESULT_JITTER_DETECTED -> ResetPathing() 후 샘플링 재시작 후 다시 체크. TODO: 이걸로 이동평균에 징후가 나타나기 전 감지하여 오염방지 할 수 있는지 확인
 		result[1] = false
 		Debug.Trace("AutoWalk: [_CheckFootstep] Footstep check failed due to insufficient movement. WalkSpeed=" + iLastCheckedWalkSpeed + ", LeftRate=" + leftRatePerSec + ", RightRate=" + rightRatePerSec, 1)
-		Debug.Notification("AutoWalk: " + walkRunAnimationName + " animation check failed due to insufficient movement.")
+		Debug.Notification("AutoWalk: DEBUG:" + walkRunAnimationName + " animation check failed due to insufficient movement.")
 	elseif leftRatePerSec < minExpectedFootstepRate || rightRatePerSec < minExpectedFootstepRate
 		result[0] = true
 		result[1] = false
@@ -1106,6 +1284,20 @@ EndFunction
 
 ; return -1: continue, 0-3: restart monitoring with new WalkSpeed, 4: footstep checks complete, restore WalkSpeed
 int Function _ProcessFootstepCheck(int walkSpeed, bool bIsRunning, float distancePerSec, float yawDeltaPerSec, float leftRatePerSec, float rightRatePerSec, int currentSampleIndex)
+	if PlayerRef.IsInCombat()
+		; 전투 중에는 패키지가 Travel 애니메이션(걷기)을 강제해 WalkSpeed 변경이 반영되지 않고
+		; 발자국 rate도 걷기(0) 기준으로 잘못 측정된다. 진행 중이던 발자국 진단을 즉시 중단한다.
+		if iFootstepCheckPhase != 0
+			Debug.Trace("AutoWalk: [MONITOR] Combat during footstep check, aborting check.", 1)
+			Debug.Notification("AutoWalk: DEBUG: Footstep check aborted due to combat - 1.")
+			; 진행 중이던 속도의 결과는 완료 시점에만 기록되므로 중단만 하면 된다.
+			; ResetFootstepCheckResults()를 부르면 이미 통과한 속도의 결과까지 지워져 이번 걷기 동안
+			; 발자국 기반 지터 감지가 모두 꺼진다. (crazy_dancing_rotating.log: 회전 댄스 30초 미감지)
+			iFootstepCheckPhase = 0
+			fFootstepCheckStartTime = 0.0
+		endif
+		return EXECUTE_SAMPLE_RESULT_CONTINUE
+	endif
 	if iFootstepCheckPhase == 0
 		return EXECUTE_SAMPLE_RESULT_CONTINUE
 	endif
@@ -1121,7 +1313,6 @@ int Function _ProcessFootstepCheck(int walkSpeed, bool bIsRunning, float distanc
 			Debug.Trace("AutoWalk: [MONITOR] Footstep check interrupted by pause, resetting.", 1)
 			fFootstepCheckStartTime = 0.0
 			iFootstepCheckPhase = 0
-			ResetFootstepCheckResults()
 		endif
 	endif
 
@@ -1134,9 +1325,10 @@ int Function _ProcessFootstepCheck(int walkSpeed, bool bIsRunning, float distanc
 				iFootstepCheckPhase = 2
 				Debug.Trace("AutoWalk: [MONITOR] Footstep check started for WalkSpeed=" + walkSpeed + ". MinDistance=" + minDistance + ", DistancePerSec=" + distancePerSec + ", YawDeltaPerSec=" + yawDeltaPerSec, 1)
 			else
+				; 방향전환 중일때 IsRunning이 일시적으로 ExpectedRunning과 반대로 나오는 경우가 있다. 문제로 보아야 하나? 일단 무시하고 진행. 로그는 남긴다.
 				Debug.Trace("AutoWalk: [MONITOR] Footstep check skipped due to unexpected player state. WalkSpeed=" + walkSpeed + ", IsRunning=" + bIsRunning + ", ExpectedRunning=" + GetExpectedRunning(walkSpeed), 1)
-				Debug.Notification("AutoWalk: Unable to detect footstep. Conflicting mod?")
-				iFootstepCheckPhase = 0
+				Debug.Notification("AutoWalk: DEBUG: Unable to detect footstep. bIsRunning=" + bIsRunning + ", ExpectedRunning=" + GetExpectedRunning(walkSpeed))
+				;iFootstepCheckPhase = 0
 			endif
 		endif
 		return EXECUTE_SAMPLE_RESULT_CONTINUE
@@ -1218,9 +1410,30 @@ EndFunction
 
 Event OnTimer(int timerID)
 	if timerID == TIMER_MONITOR_JITTER
+		; CancelTimer()는 이미 큐에 들어간 타이머 이벤트를 취소하지 못한다. CleanupAfterWalking() 이후에 도착한
+		; 틱이 지터를 판정해 ResetPathing()을 부르면 정지 후 플레이어가 AI-driven 상태로 남아 조작이 먹통된다.
+		if !bIsPreparedForWalking
+			Debug.Trace("AutoWalk: OnTimer: Monitor tick after CleanupAfterWalking(). Ignoring.", 1)
+			return
+		endif
+		; 전투 중인데 scene.OnEnd가 오지 않아 WALKING 상태에 갇혀 계속 걷는 경우를 먼저 잡는다.
+		; (정지를 시작하면 이 틱의 나머지 처리는 건너뛴다.)
+		if TryStopForCombat()
+			return
+		endif
 		; 과적 안전망 폴링: OnItemAdded/OnItemRemoved 이벤트만으로는 다른 모드 디버프가 CarryWeight 임계값을
 		; 바꾸는 경우를 감지하지 못하므로, 걷는 동안엔 fEncumbranceCheckInterval마다 한 번씩만 재계산한다.
 		; 여기서의 비교는 단순 시간 차이라 매 틱 저렴하고, GetInventoryWeight()는 간격마다만 호출된다.
+		; 전투 중에는 발자국 진단을 진행하지 않는다. 진행 중이던 체크가 있으면 초기화해
+		; 잘못된 속도/rate로 진단이 오염되는 것을 막는다. (진단은 전투가 끝난 뒤 재시도)
+		if PlayerRef.IsInCombat()
+			if iFootstepCheckPhase != 0
+				Debug.Trace("AutoWalk: [MONITOR] Combat detected in monitor timer, aborting footstep check.", 1)
+				Debug.Notification("AutoWalk: DEBUG: Footstep check aborted due to combat - 2.")
+				iFootstepCheckPhase = 0
+				fFootstepCheckStartTime = 0.0
+			endif
+		endif
 		if iFootstepCheckPhase == 0
 			float now = Utility.GetCurrentRealTime()
 			if LastEncumbranceCheckTime < 0.0 || now - LastEncumbranceCheckTime >= fEncumbranceCheckInterval
@@ -1231,7 +1444,7 @@ Event OnTimer(int timerID)
 		MonitorResult result = ExecuteSample(AutoWalkScript.WalkSpeed, PlayerRef.IsSneaking(), PlayerRef.IsRunning())
 		int rc = result.resultCode
 		if rc == EXECUTE_SAMPLE_RESULT_JITTER_DETECTED
-			Debug.Trace("AutoWalk: OnTimer: Jitter detected! Call ResetPathing(): TryCount=" + ResetPathingTryCount, 1)
+			Debug.Trace("AutoWalk: OnTimer: " + sTickStamp + " Jitter detected! Call ResetPathing(): TryCount=" + ResetPathingTryCount, 1)
 			; 마지막 재시도로부터 MinResetPathingInterval 이상 지났으면 누적 카운트를 초기화한다.
 			; 같은 에스컬레이션 상황 안에서만 카운트가 의미 있으므로, 간격이 지난 뒤의 지터는 새로 시작된 문제로 본다.
 			if Utility.GetCurrentRealTime() - LastResetPathingTime >= MinResetPathingInterval
@@ -1314,37 +1527,58 @@ Event OnTimer(int timerID)
 		endif
 	elseif timerID == TIMER_RESTORE_3RD_PERSON
 		Debug.Trace("AutoWalk: OnTimer: Restoring 3rd person view", 1)
-		if restoreWeaponDrawnState
-			restoreWeaponDrawnState = false
-			if playerref.IsWeaponDrawn()
-				; Fallout4.esm의 RaiderSheath
-				Idle lowerWeapon = Game.GetForm(0x00017ADD) as Idle
-				if lowerWeapon
-					playerref.PlayIdle(lowerWeapon)
-				endif
-			endif
-		else
-			Game.ForceThirdPerson()
-			; GetCameraCurrentZoomOffset is None???
-			;Debug.Notification("AutoWalk: After ForceThirdPerson: zoom=" + GardenOfEden2.GetCameraCurrentZoomOffset())
-			Utility.Wait(0.1)
-			ResetPathing(force1stPerson = false, withIdle = false)
-		endif
+		Game.ForceThirdPerson()
+		; GetCameraCurrentZoomOffset is None???
+		;Debug.Notification("AutoWalk: After ForceThirdPerson: zoom=" + GardenOfEden2.GetCameraCurrentZoomOffset())
+		Utility.Wait(0.1)
+		; 시점 복원은 걷기가 끝났어도 해야 하지만, ResetPathing()은 걷는 중일 때만 의미가 있다(내부 가드가 처리).
+		ResetPathing(force1stPerson = false, withIdle = false)
 	elseif timerID == TIMER_OVER_ENCUMBRANCE_CHECK
 		Debug.Trace("AutoWalk: OnTimer: Checking over encumbrance...") 
 		CheckEncumbranceState()
 	endif
 EndEvent
 
+; 전투 중인데 scene.OnEnd가 오지 않아 WALKING 상태에 갇혀 계속 걷는 경우를 위한 안전망.
+; AutoWalk의 정상 전투 정지 경로(CheckCombatStateAndStop)를 호출해 No Aggro/CombatWarning 가드,
+; 경고 메시지, STOPPING 정리 로직을 그대로 재사용한다. 정지를 시작했으면 true를 반환한다.
+bool Function TryStopForCombat()
+	if PlayerRef.IsInCombat() && !AutoWalkScript.bCaptive && AutoWalkScript.bCombatWarning && AutoWalkScript.IsWalking() && AutoWalkScript.GetState() != "STOPPING"
+		Debug.Trace("AutoWalk: [MONITOR] In combat while walking. Requesting combat stop.", 1)
+		AutoWalkScript.CheckCombatStateAndStop(true)
+		return true
+	endif
+	return false
+EndFunction
+
 function ResetPathing(bool force1stPerson = false, bool withIdle = false)
-	Debug.Trace("AutoWalk: ResetPathing(): Resetting pathing state: force1stPerson=" + force1stPerson + ", withIdle=" + withIdle, 1)
+	Debug.Trace("AutoWalk: ResetPathing(): " + _Stamp() + " Resetting pathing state: force1stPerson=" + force1stPerson + ", withIdle=" + withIdle, 1)
+	; 걷기가 끝난 뒤(ReleasePlayer() 이후)에 SetPlayerAIDriven(true)를 하면 플레이어 조작이 먹통된다.
+	; 정지 직후 도착한 타이머(TIMER_RESTORE_3RD_PERSON 등)에서 불리는 경우를 여기서 막는다.
+	if !bIsPreparedForWalking
+		Debug.Trace("AutoWalk: ResetPathing(): Not walking (cleaned up). Skipped.", 1)
+		return
+	endif
 	Game.SetPlayerAIDriven(false)
 	PlayerRef.EvaluatePackage(true)
 	if withIdle
 		PlayerRef.PlayIdle(IdleStop)
 		Utility.Wait(0.5)
 	endIf
+
+	; 위의 대기 중 락이 풀린 사이 정지 처리가 끝났을 수 있으므로 다시 확인한다.
+	if !bIsPreparedForWalking
+		Debug.Trace("AutoWalk: ResetPathing(): Walking stopped while resetting. Leaving player AI-driven off.", 1)
+		return
+	endif
 	Game.SetPlayerAIDriven(true)
+	if !bIsPreparedForWalking
+		; SetPlayerAIDriven(true) 호출 도중 ReleasePlayer()가 먼저 끝난 경우 되돌린다.
+		Debug.Trace("AutoWalk: ResetPathing(): Walking stopped during SetPlayerAIDriven(true). Reverting.", 1)
+		Game.SetPlayerAIDriven(false)
+		PlayerRef.EvaluatePackage(true)
+		return
+	endif
 	bool restore3rdPerson = false
 	if force1stPerson
 		restore3rdPerson = GardenOfEden.Is3rdPersonVisible()
@@ -1375,7 +1609,10 @@ endFunction
 	   ex) State can go to STOPPING while the thread is still running, and the function returns
 	   trying to start walking again.
     4. PlayerRef.DrawWeapon() - no loading screen, smooth rotation. Path Finder will rotate the player to
-	   face the destination automatically and perfectly. Settled on this approach finally.
+	   face the destination automatically and perfectly. (DEPRECATED) True Third Person(F4SE, nexus 109159)
+	   처럼 무기를 항상 relaxed 상태로 유지하는 모드에서는 드로우 전환이 일어나지 않아 동작하지 않는다.
+    5. Game.ForceFirstPerson() - no loading screen. 걷기 시작시 1인칭으로 강제 전환해 정렬한 뒤
+	   TIMER_RESTORE_3RD_PERSON(2초)로 3인칭 복귀. 현재 채택한 방식.
 	
 	Reason for player rotation: If the player is facing the wrong direction in 3rd person when starting to walk,
 	   jittering(Crazy Dance) can occur, and the player may not reach the destination.

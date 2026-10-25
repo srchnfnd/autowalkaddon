@@ -159,6 +159,29 @@ bool isCompleteBuildingScheduled = false
 WorldSpace lastPlayerWorldSpace = None
 CustomDestinationMarkerInfo currentDestinationMarkerInfo = None
 
+; ----- 지면 Z 측정 실패 표시값 -----
+; FO4 월드의 지면 Z는 음수일 수 있다(해안선, Far Harbor, 지하 지형 등). 따라서 -1.0 같은 값을
+; "측정 실패"로 쓰면 실제 지면 Z가 -1.0 이하인 곳에서 정상 결과가 실패로 오인된다.
+; 엔진 월드 좌표 범위(수만 유닛)를 한참 벗어나는 값을 실패 표시로 쓰고, 판정은 IsValidZ()로만 한다.
+float INVALID_Z = -1000000.0 const
+
+; ----- 목적지 지면 Z 재측정 상태 -----
+; 지면 측정(GetGroundZ)이 진행 중인지. 프로브 중복 생성/RayCast 중복 호출을 막는다.
+bool bGroundProbeInProgress = false
+; 마지막 GetGroundZ가 어떤 방법으로 결과를 냈는지 (GROUND_PROBE_*)
+int lastGroundProbeMode = 0
+; 마지막 GetGroundZ에서 목적지 셀이 attached였는지(= 중력 낙하/RayCast를 실제로 시도했는지).
+; false면 로딩 딜레이 등으로 "아직 측정 불가" 상태였던 것이므로 재측정 횟수를 소모하지 않는다.
+bool lastGroundProbeAttached = false
+int GROUND_PROBE_NONE = 0 const
+int GROUND_PROBE_NAVMESH = 1 const
+int GROUND_PROBE_GRAVITY = 2 const
+int GROUND_PROBE_RAYCAST = 3 const
+; 목적지 셀이 로드 그리드에 들어온 뒤의 재측정 시도 횟수(목적지별). 무한 재측정 방지.
+CustomDestinationMarkerInfo groundReprobeInfo = None
+int groundReprobeCount = 0
+int GROUND_REPROBE_MAX = 3 const
+
 ; ====================
 ; === QUEST EVENTS ===
 ; ====================
@@ -176,6 +199,11 @@ Event Actor.OnPlayerLoadGame(Actor sender)
   SUP_F4SE.RegisterForSUPEvent("OnPlayerMapMarkerStateChange", self as Form, "Mors:AutoWalkMarkerDB", "OnPlayerMapMarkerStateChange", true, false)
   SUP_F4SE.RegisterForSUPEvent("OnCellChange", self as Form, "Mors:AutoWalkMarkerDB", "OnCellChange", true, false)
   isCalibrating = false
+
+  ; 지도 라벨이 ESP 기본 이름으로 굳기 전에, 이름만 먼저 빠르게 다시 적용한다.
+  ; (아래 databaseState가 BUILDING이면 RefreshUserMapMarkerUsedList를 건너뛰므로,
+  ;  이름 적용은 이 빠른 경로에서 항상 수행한다.)
+  ApplyAllUserMapMarkerNames()
 
   if databaseState == AWR_DB_STATE_BUILDING()
     lastNotificationTime = 0.0
@@ -197,10 +225,11 @@ Event Actor.OnPlayerLoadGame(Actor sender)
       return
     endif
   endif
-  ; update user map marker usedList and spareList from json files for current worldspace
-  ; this is needed because FormList does not persist its contents across save/load
+  ; update user map marker usedList and spareList from json files.
+  ; this is needed because FormList does not persist its contents across save/load.
+  ; 모든 지원 월드스페이스를 복원한다(현재 월드스페이스가 Diamond City/실내여도 마커 이름이 유지되도록).
+  ; MCM 슬롯(markerSlot*)은 프로퍼티라 세이브에 저장되고 OnMCMOpen에서 갱신되므로 여기서는 호출하지 않는다(JSON I/O 절감).
   RefreshUserMapMarkerUsedList()
-  RefreshUserMapMarkersForMCM()
 EndEvent
 
 Event OnInit()
@@ -217,9 +246,11 @@ EndFunction
 Function OnCellChange(Cell newCell)
   Debug.Trace("AutoWalk: OnCellChange: Cell=" + newCell, 1)
   ; only if we have a pending custom destination marker to update
-  if currentDestinationMarkerInfo != None && currentDestinationMarkerInfo.playerMarkerZProbed == false
-    ;GetPlayerWorldSpace()
-    SendUpdateCustomDestination()
+  if currentDestinationMarkerInfo != None
+    ; 셀이 바뀌어 목적지 셀이 로드 그리드에 들어왔을 수 있으므로 재측정을 요청한다.
+    ; (이미 확정됐거나 / 목적지가 아직 로드 그리드 밖이거나 / 측정 중이면 ReRequestGroundZ가
+    ;  즉시 리턴하므로 프로브 생성·RayCast·이벤트 전송이 일어나지 않는다.)
+    ReRequestGroundZ()
   Else
     Debug.Trace("AutoWalk: OnCellChange: No pending custom destination marker to update.", 1)
   endif
@@ -576,14 +607,16 @@ ObjectReference Function GetCustomDestinationMarkerAsync()
     dstInfo.nearestStaticMarker = None
     dstInfo.nearestStaticMarkerDistance = 0.0
   else
-    ; 湲곗〈 罹먯떆瑜??ъ궗?⑺븷 ?뚮룄 currentDestinationMarkerInfo??X/Y????긽 理쒖떊 留덉빱 醫뚰몴濡?媛깆떊?쒕떎.
-    ; (由щ줈????stale 罹먯떆媛 ?댁븘?④굅?? ?ㅻⅨ ?꾩튂濡?留덉빱瑜???릿 寃쎌슦 X/Y媛 ??媛믪쑝濡??⑥쓣 ???덈떎.)
+    ; Even when reusing an existing cache, always refresh currentDestinationMarkerInfo's
+    ; X/Y with the latest marker coordinates.
+    ; (After a reload a stale cache may survive, or the marker may have been moved
+    ; elsewhere; otherwise X/Y would keep the old values.)
     float markerDist = Math.Sqrt((dstInfo.playerMarkerX - markerInfo.X) * (dstInfo.playerMarkerX - markerInfo.X) + \
                                 (dstInfo.playerMarkerY - markerInfo.Y) * (dstInfo.playerMarkerY - markerInfo.Y))
     dstInfo.playerMarkerX = markerInfo.X
     dstInfo.playerMarkerY = markerInfo.Y
     if markerDist > 50.0
-      ; 紐⑹쟻吏 X/Y媛 ?щ씪議뚮떎硫?湲곗〈???꾨줈釉뚰븳 Z??臾댄슚?? ?ы봽濡쒕툕?섎룄濡?珥덇린?뷀븳??
+      ; The destination X/Y changed, so any previously probed Z is invalid.
       Debug.Trace("AutoWalk: Custom marker position changed, invalidating cached ground Z.", 1)
       dstInfo.playerMarkerZ = PlayerRef.Z
       dstInfo.playerMarkerZProbed = false
@@ -742,22 +775,17 @@ Function CalibrateCustomDestinationMarker()
 EndFunction
 
 ; Sends the custom event to update the custom destination marker.
-bool Function SendUpdateCustomDestination(bool fallbackDraft = false)
+; skipProbe=true: 호출자가 이미 지면 Z를 측정해 반영했으므로 GetGroundZ를 다시 부르지 않는다.
+;                 (ReRequestGroundZ → 여기 → GetGroundZ로 RayCast가 두 번 실행되던 중복 제거)
+bool Function SendUpdateCustomDestination(bool fallbackDraft = false, bool skipProbe = false)
   if currentDestinationMarkerInfo
-    ; Z??吏??湲곕컲(GardenOfEden3.GetTerrainHeightAtReference)?쇰줈 ?쎌쑝誘濡?
-    ; ???댁긽 紐⑹쟻吏 ?怨??뚮젅?댁뼱 ???媛숈쓣 ?꾩슂媛 ?녿떎.
-    ; 硫由??덈뒗 紐⑹쟻吏??利됱떆 ?뺥솗??吏??Z媛 ?뺥빐?몄빞 紐?? ?꾩뿉 寃쎈줈李얘린濡?硫덉텛吏 ?딅뒗??
-    if currentDestinationMarkerInfo.playerMarkerZProbed == false
+    if skipProbe
+      Debug.Trace("AutoWalk: SendUpdateCustomDestination: probe skipped (caller already measured), Z=" + currentDestinationMarkerInfo.playerMarkerZ, 1)
+    elseif currentDestinationMarkerInfo.playerMarkerZProbed == false
       Debug.Trace("AutoWalk: Determining ground height for custom destination marker...", 1)
       float groundZ = GetGroundZ(currentDestinationMarkerInfo.playerMarkerX, currentDestinationMarkerInfo.playerMarkerY, currentDestinationMarkerInfo.playerMarkerZ)
-      if groundZ > -1.0
+      if IsValidZ(groundZ)
         currentDestinationMarkerInfo.playerMarkerZ = groundZ
-        currentDestinationMarkerInfo.playerMarkerZProbed = true
-      else
-        ; navmesh媛 ?녿뒗 紐⑹쟻吏: GetGroundZ媛 ?ㅽ뙣(-1)瑜??뚮졇?? 湲곗〈 Z瑜???뼱?곗? ?딅뒗??
-        ; 寃쎈줈李얘린 遺덈뒫??媛먯??섎뒗 jitter/ResetPathing ?쒖뒪?쒖씠 ?먯뿰?ㅻ읇寃?泥섎━?섎룄濡??붾떎.
-        Debug.Trace("AutoWalk: Ground height detection failed (no navmesh). Keeping Z=" + currentDestinationMarkerInfo.playerMarkerZ, 1)
-        currentDestinationMarkerInfo.playerMarkerZProbed = true
       endif
     else
       Debug.Trace("AutoWalk: Ground height for custom destination marker already probed: Z=" + currentDestinationMarkerInfo.playerMarkerZ, 1)
@@ -771,12 +799,22 @@ bool Function SendUpdateCustomDestination(bool fallbackDraft = false)
 EndFunction
 
 ; Loads marker fix data from JSON, if available.
+;
+; 조회는 마커의 "정의(출처) 플러그인"(GardenOfEden2.LookupPluginNameByForm) 기준으로 한다.
+; 예전에는 "충돌 승자 플러그인"(GetLastOverridePluginFile)을 썼지만, 목적지 마커를 나중에
+; override하는 모드가 등장하면 승자가 바뀌어 픽스를 못 찾는 문제(future proof 하지 않음)가 있었다.
+; 출처 플러그인은 override와 무관하게 불변이라 이 문제가 없다.
+;
+; 지원 출처 플러그인: Fallout4.esm, DLCCoast.esm(Far Harbor), DLCNukaWorld.esm(Nuka World).
+; 그 외 출처(모드가 추가한 마커 등)는 지원하지 않으며 None을 반환한다.
 float[] Function GetMarkerFix(ObjectReference marker)
+  string pluginFile = GardenOfEden2.LookupPluginNameByForm(marker)
+  if pluginFile != "Fallout4.esm" && pluginFile != "DLCCoast.esm" && pluginFile != "DLCNukaWorld.esm"
+    return None
+  endif
   string formIdStr = MarkerFormIdHexStr(marker.GetFormId())
-  ;string pluginFile = GardenOfEden2.LookupPluginNameByForm(marker)
-  string pluginFile = GardenOfEden2.GetLastOverridePluginFile(marker)
   string fileName = "Data/Mors Auto Walk/MarkerFix_" + pluginFile + ".json"
-  Debug.Trace("AutoWalk: GetMarkerFix: Searching for marker fix for [" + formIdStr + "](" + marker + "), plugin=" + pluginFile, 1)
+  Debug.Trace("AutoWalk: GetMarkerFix: Searching for marker fix for [" + formIdStr + "](" + marker + "), sourcePlugin=" + pluginFile, 1)
 
   SUP_F4SE:JSONValue[] fix = SUP_F4SE.JSONGetValueArray(fileName, formIdStr + "_position", 0)
   Debug.Trace("AutoWalk: GetMarkerFix: " + fix, 1)
@@ -788,11 +826,11 @@ float[] Function GetMarkerFix(ObjectReference marker)
     return ret
   endif
 
-  ; To save a fix, you could use:
-  ; SUP_F4SE.JSONClearKey(fileName, formIdStr, 0)
-  ; SUP_F4SE.JSONAppendValueFloat(fileName, formIdStr, marker.X , 0)
-  ; SUP_F4SE.JSONAppendValueFloat(fileName, formIdStr, marker.Y , 0)
-  ; SUP_F4SE.JSONAppendValueFloat(fileName, formIdStr, marker.Z , 0)
+  ; To save a fix, you could use: (키는 소문자 hex + "_position"/"_name" 규칙)
+  ; SUP_F4SE.JSONClearKey(fileName, formIdStr + "_position", 0)
+  ; SUP_F4SE.JSONAppendValueFloat(fileName, formIdStr + "_position", marker.X , 0)
+  ; SUP_F4SE.JSONAppendValueFloat(fileName, formIdStr + "_position", marker.Y , 0)
+  ; SUP_F4SE.JSONAppendValueFloat(fileName, formIdStr + "_position", marker.Z , 0)
   return None
 EndFunction
 
@@ -805,6 +843,14 @@ struct UserMapMarker
   float X
   float Y
   float Z
+EndStruct
+
+; UserMarker_<WorldSpace>.json 루트를 한 번에 읽어 메모리에 올린 엔트리.
+; key는 조회 시 대소문자 문제를 없애기 위해 소문자로 정규화해 둔다.
+Struct UserMarkerJsonEntry
+  String jsonKey
+  String sValue
+  float fValue
 EndStruct
 
 bool gDisplayUserMarkers = false
@@ -1016,18 +1062,121 @@ Function SaveUserMapMarkerInfo(ObjectReference marker, String name)
   rc = SUP_F4SE.JSONSetValueFloat(fileName, formIdStr + "_z", marker.z, 0)
 EndFunction
 
-; Loads the name for a user map marker from a JSON file.
+; 지정한 월드스페이스의 사용자 마커 JSON 루트를 1회 읽어 메모리에 올린다.
+; 예전에는 마커마다 JSONGetValue를 4회씩 호출해 파일 I/O가 반복되었고, 마커가 9개일 때 수 초가 걸려
+; 로드 직후 Pip-Boy 지도에 ESP 기본 이름이 잠깐 보였다. 루트를 한 번 읽고 메모리에서 조회하면
+; JSON 호출이 (마커수 * 4)회 -> 월드스페이스당 1회로 줄어든다.
+UserMarkerJsonEntry[] Function LoadUserMapMarkerEntries(WorldSpace ws)
+  string worldSpaceStr = WorldSpaceToString(ws)
+  string fileName = "Data/Mors Auto Walk/UserMarker_" + worldSpaceStr + ".json"
+  SUP_F4SE:JSONValue[] raw = SUP_F4SE.JSONGetValueArray(fileName, "", 0)
+  if !raw
+    Debug.Trace("AutoWalk: LoadUserMapMarkerEntries(" + worldSpaceStr + "): no entries in " + fileName, 1)
+    return None
+  endif
+  UserMarkerJsonEntry[] ret = new UserMarkerJsonEntry[raw.Length]
+  int i = 0
+  while i < raw.Length
+    UserMarkerJsonEntry entry = new UserMarkerJsonEntry
+    SUP_F4SE:JSONValue rawVal = raw[i]
+    if rawVal
+      entry.jsonKey = GardenOfEden.ToLowerStr(rawVal.JSONkey)
+      entry.sValue = rawVal.JSONsValue
+      entry.fValue = rawVal.JSONfValue
+    endif
+    ret[i] = entry
+    i += 1
+  endwhile
+  Debug.Trace("AutoWalk: LoadUserMapMarkerEntries(" + worldSpaceStr + "): loaded " + ret.Length + " keys from " + fileName, 1)
+  return ret
+EndFunction
+
+; 메모리에 올린 JSON 엔트리에서 지정한 폼ID의 이름/좌표를 찾는다.
+UserMapMarker Function FindUserMapMarker(UserMarkerJsonEntry[] entries, string formIdStr)
+  if !entries
+    return None
+  endif
+  string prefix = GardenOfEden.ToLowerStr(formIdStr)
+  string nameKey = prefix + "_name"
+  string xKey = prefix + "_x"
+  string yKey = prefix + "_y"
+  string zKey = prefix + "_z"
+  string markerName = ""
+  bool hasName = false
+  float xVal = 0.0
+  float yVal = 0.0
+  float zVal = 0.0
+  int i = 0
+  while i < entries.Length
+    UserMarkerJsonEntry entry = entries[i]
+    if entry
+      string entryKey = entry.jsonKey
+      if entryKey == nameKey
+        markerName = entry.sValue
+        hasName = true
+      elseif entryKey == xKey
+        xVal = entry.fValue
+      elseif entryKey == yKey
+        yVal = entry.fValue
+      elseif entryKey == zKey
+        zVal = entry.fValue
+      endif
+    endif
+    i += 1
+  endwhile
+  if !hasName || markerName == ""
+    return None
+  endif
+  if xVal == 0.0 && yVal == 0.0 && zVal == 0.0
+    return None
+  endif
+  UserMapMarker ret = new UserMapMarker
+  ret.name = markerName
+  ret.X = xVal
+  ret.Y = yVal
+  ret.Z = zVal
+  return ret
+EndFunction
+
+; 루트에서 읽은 엔트리가 실제로 키를 채워 주는지 확인한다.
+; (예상 밖 동작이면 기존 방식으로 폴백해 사용자 마커 정보를 잃지 않도록 한다.)
+bool Function AreUserMarkerEntriesUsable(UserMarkerJsonEntry[] entries)
+  if !entries
+    return false
+  endif
+  int i = 0
+  while i < entries.Length
+    UserMarkerJsonEntry entry = entries[i]
+    if entry && entry.jsonKey != ""
+      return true
+    endif
+    i += 1
+  endwhile
+  return false
+EndFunction
+
+; 단일 마커용 함수. 루트 읽기가 가능하면 JSON을 1회만 읽는다.
 UserMapMarker Function LoadUserMapMarkerInfo(ObjectReference marker)
+  if !marker
+    return None
+  endif
+  UserMarkerJsonEntry[] entries = LoadUserMapMarkerEntries(marker.GetWorldSpace())
+  if AreUserMarkerEntriesUsable(entries)
+    return FindUserMapMarker(entries, MarkerFormIdHexStr(marker.GetFormId()))
+  endif
+  return LoadUserMapMarkerInfoLegacy(marker)
+EndFunction
+
+; 기존 방식(키마다 JSONGetValue 호출). 루트 읽기를 사용할 수 없을 때의 폴백 전용이다.
+UserMapMarker Function LoadUserMapMarkerInfoLegacy(ObjectReference marker)
   string formIdStr = MarkerFormIdHexStr(marker.GetFormId())
   string worldSpaceStr = WorldSpaceToString(marker.GetWorldSpace())
   string fileName = "Data/Mors Auto Walk/UserMarker_" + worldSpaceStr + ".json"
-  Debug.Trace("AutoWalk: LoadUserMapMarkerInfo: Loading user map marker info for [" + formIdStr + "](" + formIdStr + ") from file: " + fileName, 1)
   string keyStr = formIdStr + "_name"
   SUP_F4SE:JSONValue jsval = SUP_F4SE.JSONGetValue(fileName, keyStr, 0)
   if !jsval || jsval.JSONsValue == ""
     return None
   endif
-  keyStr = formIdStr + "_position"
   SUP_F4SE:JSONValue jsX = SUP_F4SE.JSONGetValue(fileName, formIdStr + "_x", 0)
   SUP_F4SE:JSONValue jsY = SUP_F4SE.JSONGetValue(fileName, formIdStr + "_y", 0)
   SUP_F4SE:JSONValue jsZ = SUP_F4SE.JSONGetValue(fileName, formIdStr + "_z", 0)
@@ -1058,7 +1207,7 @@ Function AddUserMapMarker(string markerName)
   if spareMarker
     SetUserMapMarkerUsed(ws, spareMarker)
     spareMarker.SetPosition(PlayerRef.x, PlayerRef.y, PlayerRef.z)
-    SUP_F4SE.MapMarkerSetName(spareMarker, markerName)
+    ApplyUserMapMarkerName(spareMarker, markerName)
     SaveUserMapMarkerInfo(spareMarker, markerName)
     cell_.markers.AddForm(spareMarker)
     if gDisplayUserMarkers
@@ -1105,13 +1254,96 @@ GridCell Function GetContainingGridCell(float x, float y, WorldSpace ws)
   return None
 EndFunction
 
+; 사용자 마커의 런타임 이름을 적용한다.
+;
+; [확인된 엔진 동작 - Pip-Boy 지도 라벨]
+;  - 지도 라벨은 "월드가 만들어지는 시점"(로드 직후, Papyrus 로드 이벤트보다 먼저)에 마커별 이름으로
+;    확정되고, 그 뒤로는 어떤 방법으로도 갱신되지 않는다. 아래는 모두 실측으로 실패한 방법들이다.
+;      MapMarkerSetName / SetDisplayName / RefreshPipBoyMenuData / RefreshMenu /
+;      Disable+Enable / AddToMap(true) / Reset()
+;  - 따라서 메인메뉴 경유 로드에서는 ESP 기본 이름(UserMarker N)이 지도에 남는다.
+;    인게임 로드(ESC - LOAD)는 플러그인 데이터를 다시 읽지 않아 우리가 적용한 런타임 이름이 살아 있는
+;    상태로 월드가 만들어지므로 커스텀 이름이 지도에 표시된다(원저자 주석의 "2번 로드" 현상과 일치).
+;  - MapMarkerSetName / SetDisplayName 값은 세이브에 저장되지 않는다(로드 후 ESP 기본값으로 돌아감).
+; 그래서 이름은 "런타임 참조 이름"으로만 적용하고, 이 이름을 사용하는 모드 자체 UI(대상 선택 목록 등)에서는
+; 항상 커스텀 이름이 보이도록 한다.
+Function ApplyUserMapMarkerName(ObjectReference marker, string name)
+  if !marker
+    return
+  endif
+  bool setNameOk = SUP_F4SE.MapMarkerSetName(marker, name)
+  ; 다른 시스템(모드 UI, 콘솔 등)이 참조 이름을 읽을 때 커스텀 이름이 보이도록 DisplayName도 함께 설정한다.
+  ; (Pip-Boy 지도 라벨에는 영향이 없다.)
+  GardenOfEden2.SetDisplayName(marker, name)
+  Debug.Trace("AutoWalk: ApplyUserMapMarkerName: [" + MarkerFormIdHexStr(marker.GetFormId()) + "] request='" + name + "' setOk=" + setNameOk + " readback='" + SUP_F4SE.MapMarkerGetName(marker) + "'", 1)
+EndFunction
+
+; 사용자 마커에 설정한 커스텀 DisplayName을 제거한다(참조 기본 이름으로 되돌림).
+Function ClearUserMapMarkerName(ObjectReference marker)
+  if !marker
+    return
+  endif
+  GardenOfEden2.SetDisplayName(marker, "")
+EndFunction
+
+; Pip-Boy 지도 데이터 갱신 요청은 제거했다.
+; GardenOfEden3.RefreshPipBoyMenuData()는 "메뉴는 항상 갱신되므로 시각적 효과가 없다"고 문서화되어 있고,
+; 실제로 사용자 마커 이름 변경 후 지도 라벨 갱신에 아무 효과가 없었다(실측).
+; 지도 라벨은 월드 생성 시점에 확정되므로 런타임 요청으로는 바꿀 수 없다.
+
+; 로드 직후, Pip-Boy 지도가 "ESP 기본 이름"으로 굳기 전에 사용자 마커 이름만 빠르게 다시 적용한다.
+; 지도 라벨은 마커가 지도 데이터에 등록되는 시점의 이름으로 표시되므로, 로드 후 최대한 빨리
+; 이름을 설정해야 지도를 열었을 때 커스텀 이름이 보인다.
+; (리스트 재구성/좌표/그리드 DB 갱신은 느리므로 뒤에서 RefreshUserMapMarkerUsedList가 담당한다.)
+Function ApplyAllUserMapMarkerNames()
+  ApplyUserMapMarkerNamesForWorld(WorldSpaceCommonwealth)
+  ApplyUserMapMarkerNamesForWorld(WorldSpaceFarHarbor)
+  ApplyUserMapMarkerNamesForWorld(WorldSpaceNukaWorld)
+EndFunction
+
+; 지정한 월드스페이스의 사용자 마커 이름만 JSON에서 읽어 적용한다(좌표/리스트는 건드리지 않는다).
+Function ApplyUserMapMarkerNamesForWorld(WorldSpace ws)
+  FormList[] lists = GetUserMapMarkerLists(ws)
+  FormList spareList = lists[0]
+  if !spareList
+    return
+  endif
+  UserMarkerJsonEntry[] entries = LoadUserMapMarkerEntries(ws)
+  if !AreUserMarkerEntriesUsable(entries)
+    return
+  endif
+  int i = 0
+  while i < spareList.GetSize()
+    ObjectReference marker = spareList.GetAt(i) as ObjectReference
+    UserMapMarker umk = FindUserMapMarker(entries, MarkerFormIdHexStr(marker.GetFormId()))
+    if umk
+      ApplyUserMapMarkerName(marker, umk.name)
+    endif
+    i += 1
+  endwhile
+  Debug.Trace("AutoWalk: ApplyUserMapMarkerNamesForWorld(" + WorldSpaceToString(ws) + "): applied user map marker names.", 1)
+EndFunction
+
+; 모든 지원 월드스페이스(Commonwealth/FarHarbor/NukaWorld)의 사용자 마커 리스트를 복원한다.
+; 예전에는 플레이어의 "현재" 월드스페이스만 복원했기 때문에 Diamond City/GoodNeighbor/실내에서
+; 로드하면 복원이 통째로 스킵되어 ESP 기본 이름이 지도에 남았다. 로드 시에는 항상 전부 복원한다.
 Function RefreshUserMapMarkerUsedList()
-  Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedList() called...", 1)
-  FormList[] lists = GetUserMapMarkerLists(GetPlayerWorldSpace())
+  RefreshUserMapMarkerUsedListForWorld(WorldSpaceCommonwealth)
+  RefreshUserMapMarkerUsedListForWorld(WorldSpaceFarHarbor)
+  RefreshUserMapMarkerUsedListForWorld(WorldSpaceNukaWorld)
+EndFunction
+
+; 지정한 월드스페이스의 사용자 마커를 JSON에서 복원한다.
+Function RefreshUserMapMarkerUsedListForWorld(WorldSpace ws)
+  Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld(" + WorldSpaceToString(ws) + ") called...", 1)
+  FormList[] lists = GetUserMapMarkerLists(ws)
   FormList spareList = lists[0]
   FormList usedList = lists[1]
-  Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedList(): spareList size=" + spareList.GetSize() + ", spareList=" + spareList, 1)
-  Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedList(): usedList size=" + usedList.GetSize() + ", usedList=" + usedList, 1)
+  if !spareList || !usedList
+    Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: unsupported worldspace " + WorldSpaceToString(ws) + ", skipping.", 1)
+    return
+  endif
+  Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld(" + WorldSpaceToString(ws) + "): spareList size=" + spareList.GetSize() + ", usedList size=" + usedList.GetSize(), 1)
   ; Clear the used list and rebuild it from the database
   int i = 0
   while i < usedList.GetSize()
@@ -1120,10 +1352,10 @@ Function RefreshUserMapMarkerUsedList()
       ObjectReference marker = f as ObjectReference
       if marker
           ; remove from cell database if present
-        GridCell cell_ = GetContainingGridCell(marker.x, marker.y, GetPlayerWorldSpace())
+        GridCell cell_ = GetContainingGridCell(marker.x, marker.y, ws)
         if cell_ && cell_.markers.HasForm(marker)
           cell_.markers.RemoveAddedForm(marker)
-          Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedList(): removed marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " from grid database", 1)
+          Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: removed marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " from grid database", 1)
         endif
         marker.Disable()
       endif
@@ -1133,30 +1365,39 @@ Function RefreshUserMapMarkerUsedList()
 
   usedList.revert()
 
+  ; JSON 루트를 1회만 읽어 두고 마커마다 메모리에서 조회한다.
+  UserMarkerJsonEntry[] entries = LoadUserMapMarkerEntries(ws)
+  bool entriesUsable = AreUserMarkerEntriesUsable(entries)
+
   i = 0
   while i < spareList.GetSize()
     ObjectReference marker = spareList.GetAt(i) as ObjectReference
-    UserMapMarker umk = LoadUserMapMarkerInfo(marker)
+    UserMapMarker umk
+    if entriesUsable
+      umk = FindUserMapMarker(entries, MarkerFormIdHexStr(marker.GetFormId()))
+    else
+      umk = LoadUserMapMarkerInfoLegacy(marker)
+    endif
     if umk
       marker.SetPosition(umk.X, umk.Y, umk.Z)
-      SUP_F4SE.MapMarkerSetName(marker, umk.name)
+      ApplyUserMapMarkerName(marker, umk.name)
       usedList.AddForm(marker)
       ; check cell and add to database if needed
-      GridCell cell_ = GetContainingGridCell(marker.x, marker.y, GetPlayerWorldSpace())
+      GridCell cell_ = GetContainingGridCell(marker.x, marker.y, ws)
       if cell_ && !cell_.markers.HasForm(marker)
         cell_.markers.AddForm(marker)
-        Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedList(): added marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " to grid database", 1)
+        Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: added marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " to grid database", 1)
       endif
       if gDisplayUserMarkers
         marker.Enable()
       endif
-      Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedList(): added marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " with name " + umk.name + " to used list", 1)
+      Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: added marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " with name " + umk.name + " to used list", 1)
     else
       ; remove from cell database if present
-      GridCell cell_ = GetContainingGridCell(marker.x, marker.y, GetPlayerWorldSpace())
+      GridCell cell_ = GetContainingGridCell(marker.x, marker.y, ws)
       if cell_ && cell_.markers.HasForm(marker)
         cell_.markers.RemoveAddedForm(marker)
-        Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedList(): removed marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " from database", 1)
+        Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: removed marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " from database", 1)
       endif
       marker.Disable()
     endif
@@ -1167,35 +1408,46 @@ EndFunction
 ; Refreshes the user map marker list in the MCM.
 Function RefreshUserMapMarkersForMCM()
   Debug.Trace("AutoWalk: RefreshUserMapMarkersForMCM() called...", 1)
+
+  ; 지원하지 않는 월드스페이스(예: Diamond City/실내)에서는 usedList가 없어 슬롯을 복원할 수 없다.
+  ; 예전에는 이때 슬롯을 모두 비웠는데, 슬롯(markerSlot0~29)은 세이브에 저장되는 프로퍼티라
+  ; Diamond City에서 MCM을 열면 목록이 빈 채로 남는 문제가 있었다. 이 경우 슬롯을 건드리지 않는다.
+  FormList[] lists = GetUserMapMarkerLists(GetPlayerWorldSpace())
+  FormList usedList = lists[1]
+  if !usedList
+    Debug.Trace("AutoWalk: RefreshUserMapMarkersForMCM(): no usedList for world=" + GetPlayerWorldSpace() + ", keeping current slots.", 1)
+    return
+  endif
+
   int idx = 0
   while idx < GetMcmUserMapMarkerSlotCount()
     SetMcmUserMapMarkerSlot(idx, "")
     idx += 1
   endwhile
 
-  FormList[] lists = GetUserMapMarkerLists(GetPlayerWorldSpace())
-  FormList usedList = lists[1]
-  if usedList
-    Debug.Trace("AutoWalk: RefreshUserMapMarkersForMCM(): world=" + GetPlayerWorldSpace() + " usedList=" + usedList + ", size=" + usedList.GetSize(), 1)
-    idx = 0
-    while idx < Math.Min(usedList.GetSize(), GetMcmUserMapMarkerSlotCount())
-      ObjectReference marker = usedList.GetAt(idx) as ObjectReference
-      string name = ""
-      UserMapMarker umk = LoadUserMapMarkerInfo(marker)
-      if umk
-        name = umk.name
-      endif
-      if !name || name == ""
-        name = SUP_F4SE.MapMarkerGetName(marker)
-      endif
-      Debug.Trace("AutoWalk: RefreshUserMapMarkersForMCM(): markerName=" + name, 1)
-      SetMcmUserMapMarkerSlot(idx, name)
-      idx += 1
-    endwhile
-  else
-    Debug.Trace("AutoWalk: RefreshUserMapMarkersForMCM(): no usedList for world=" + GetPlayerWorldSpace(), 1)
-    ;Debug.Notification("AutoWalk: User map markers not supported for this worldspace."); no use because it shows up after MCM is closed
-  endif
+  Debug.Trace("AutoWalk: RefreshUserMapMarkersForMCM(): world=" + GetPlayerWorldSpace() + " usedList=" + usedList + ", size=" + usedList.GetSize(), 1)
+  UserMarkerJsonEntry[] entries = LoadUserMapMarkerEntries(GetPlayerWorldSpace())
+  bool entriesUsable = AreUserMarkerEntriesUsable(entries)
+  idx = 0
+  while idx < Math.Min(usedList.GetSize(), GetMcmUserMapMarkerSlotCount())
+    ObjectReference marker = usedList.GetAt(idx) as ObjectReference
+    string name = ""
+    UserMapMarker umk
+    if entriesUsable
+      umk = FindUserMapMarker(entries, MarkerFormIdHexStr(marker.GetFormId()))
+    else
+      umk = LoadUserMapMarkerInfoLegacy(marker)
+    endif
+    if umk
+      name = umk.name
+    endif
+    if !name || name == ""
+      name = SUP_F4SE.MapMarkerGetName(marker)
+    endif
+    Debug.Trace("AutoWalk: RefreshUserMapMarkersForMCM(): markerName=" + name, 1)
+    SetMcmUserMapMarkerSlot(idx, name)
+    idx += 1
+  endwhile
 
   MCM.RefreshMenu()
 EndFunction
@@ -1243,12 +1495,13 @@ Function UpdateUserMapMarkerList(int idx, string markerName)
     endif
     usedList.RemoveAddedForm(marker)
     marker.Disable()
+    ClearUserMapMarkerName(marker)
     RemoveUserMapMarker(marker)
     RefreshUserMapMarkersForMCM()
   else
     SetMcmUserMapMarkerSlot(idx, markerName)
     SaveUserMapMarkerInfo(marker, markerName) ; Save separately because SUP_F4SE.MapMarkerSetName is not reliable
-    SUP_F4SE.MapMarkerSetName(marker, markerName)
+    ApplyUserMapMarkerName(marker, markerName)
     Debug.Trace("AutoWalk: UpdateUserMapMarkerList(): user marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " name changed to " + SUP_F4SE.MapMarkerGetName(marker), 1)
   endif
 EndFunction
@@ -1281,32 +1534,41 @@ EndFunction
 ;     return Math.Sqrt(2.0 * heightMeters / gravity)
 ; endFunction
 
+; 지면 Z 측정 결과가 유효한지. (INVALID_Z와의 부동소수 동등 비교 대신 충분히 떨어진 경계로 판정)
+bool Function IsValidZ(float z)
+  return z > -500000.0
+EndFunction
+
 float function GetFreeFallTime(float heightUnits)
     float gravityUnits = 515.0
     return Math.Sqrt(2.0 * heightUnits / gravityUnits)
 endFunction
 
 ; Returns the ground Z coordinate at the specified (x, y, z) position.
-; Strategy:
-;   1) RayCast downward - gives exact terrain Z, but ONLY works when the target cell is
-;      LOADED (physics only exists in loaded cells).
-;   2) Navmesh snap (MoveToNearestNavmeshLocation) - works even for far-away (unloaded)
-;      cells because it searches the global navmesh, but fails in navmesh holes.
-; Returns -1.0 if neither method determines a ground Z.
+; 지면 측정 전략 (2026-10):
+;   1) navmesh   - 항상 시도. MoveToNearestNavmeshLocation은 전역 navmesh를 검색하므로
+;                  원격/미로드 셀도 가능하지만 navmesh hole에서는 실패한다.
+;   2) gravity   - 목적지 셀이 attached일 때 1순위. probe를 떨어뜨려 착지 Z를 얻고,
+;                  성공하면 신뢰할 수 있는 확정값이므로 ZProbed=true로 재측정을 멈춘다.
+;   3) raycast   - attached인데 gravity가 실패했을 때만 fallback (RayCast는 개활지에서만 유용).
+; gravity/raycast는 둘 다 목적지 셀이 로드돼 있을 때만 의미가 있다. 실내 셀에서는 probe의
+; 부모 셀이 플레이어 셀과 동일해 이 둘을 시도할 이유가 없으므로 attached 판정에서
+; PlayerRef.IsInInterior()로 제외한다.
+; 어떤 방법으로도 지면 Z를 얻지 못하면 INVALID_Z를 반환한다(판정은 IsValidZ()).
 Float Function GetGroundZ(float x, float y, float z)
+  bGroundProbeInProgress = true
+  lastGroundProbeMode = GROUND_PROBE_NONE
+  lastGroundProbeAttached = false
+  ; 측정이 수 초 걸리므로, 측정 시작 시점의 목적지 정보에만 확정(ZProbed) 표시를 한다.
+  ; (도중에 목적지가 바뀌면 새 목적지를 잘못 확정 처리하지 않도록)
+  CustomDestinationMarkerInfo probeInfo = currentDestinationMarkerInfo
   Debug.Trace("AutoWalk: GetGroundZ: ground probe = " + GroundProbeForm, 1)
-
-  ; --- 1) RayCast down (works for loaded cells, gives exact terrain Z) ---
-  float rayZ = RayCastGroundZ(x, y)
-  if rayZ > -1.0
-    return rayZ
-  endif
-
-  ; --- 2) Fallback: navmesh snap (remote-capable) ---
   ObjectReference probeObject = PlayerRef.PlaceAtMe(GroundProbeForm)
-  probeObject.SetPosition(x, y, z + 500)
+  probeObject.SetPosition(x, y, z + 1000)
   probeObject.PreloadExteriorCell()
   probeObject.WaitFor3DLoad()
+
+  ; --- 1) navmesh snap (remote-capable) ---
 
   float beforeX = probeObject.x
   float beforeY = probeObject.y
@@ -1324,21 +1586,131 @@ Float Function GetGroundZ(float x, float y, float z)
 
   Debug.Trace("AutoWalk: GetGroundZ: probe before=(" + beforeX as Int + "," + beforeY as Int + "," + beforeZ as Int + ") after=(" + afterX as Int + "," + afterY as Int + "," + afterZ as Int + ") moved=" + moved, 1)
 
-  probeObject.Delete()
-
-  if moved >= 10.0
-    Debug.Trace("AutoWalk: GetGroundZ: navmesh ground Z=" + afterZ, 1)
-    Debug.Notification("AutoWalk: Ground height determined: Z = " + afterZ)
-    return afterZ
+  Debug.Trace("AutoWalk: GetGroundZ: navmesh ground Z=" + afterZ, 1)
+  Debug.Notification("AutoWalk: DEBUG: Ground height by navmesh: Z = " + afterZ)
+  ; MoveToNearestNavmeshLocation 은 리턴값이 없어 성공여부를 moved로 판단하고 실패인 경우 afterZ를 INVALID_Z로 설정
+  if moved < 1.0
+    Debug.Trace("AutoWalk: GetGroundZ: navmesh snap failed (moved=" + moved + "), afterZ invalid", 1)
+    afterZ = INVALID_Z
   endif
 
-  Debug.Trace("AutoWalk: GetGroundZ: no navmesh at target, returning failure (-1).", 1)
-  return -1.0
+  float probeZ = afterZ
+  if IsValidZ(afterZ)
+    lastGroundProbeMode = GROUND_PROBE_NAVMESH
+  endif
+
+  ; 중력 낙하와 RayCast는 둘 다 목적지 셀이 attached(플레이어 주변 로드 그리드, 기본 ±2셀)일
+  ; 때만 의미가 있다. 원격 셀에서는 Havok이 돌지 않고(프로브가 떨어지지 않음) RayCast도
+  ; 맞지 않으므로, 이 경우 navmesh 결과만 쓰고 RayCast 9발을 낭비하지 않는다.
+  Cell probeCell = probeObject.GetParentCell()
+  bool attached = !PlayerRef.IsInInterior() && probeCell != None && probeCell.IsAttached() && probeObject.Is3DLoaded()
+  lastGroundProbeAttached = attached
+  if !attached
+    Debug.Trace("AutoWalk: GetGroundZ: target cell not attached (remote). navmesh only, skipping gravity/raycast.", 1)
+  else
+    ; --- 2) Gravity drop (primary) ---
+    ; 개활지가 아닌 곳(나무/건물)에서는 RayCast가 캐노피 등에 맞아 부정확하므로 중력 낙하를 우선한다.
+    ; 떨어뜨릴 시작 높이: 추정 Z / navmesh Z / 플레이어 Z 중 가장 높은 값 + 1000
+    float startZ = Math.Max(Math.Max(z, afterZ), PlayerRef.Z) + 1000.0
+    float floorZ = -100000.0
+    if IsValidZ(afterZ)
+      floorZ = afterZ - 3000.0 ; 이보다 더 떨어지면 지형을 뚫고 빠진 것으로 본다
+    endif
+    float dropZ = DropProbeGroundZ(probeObject, x, y, startZ, floorZ)
+    if IsValidZ(dropZ)
+      Debug.Notification("AutoWalk: DEBUG: Ground height by gravity: Z = " + dropZ)
+      if IsValidZ(probeZ)
+        probeZ = Math.Min(probeZ, dropZ)
+      else
+        probeZ = dropZ
+      endif
+      lastGroundProbeMode = GROUND_PROBE_GRAVITY
+      ; 중력 낙하는 신뢰할 수 있는 확정값이므로 이후 재측정을 멈춘다.
+      if probeInfo
+        probeInfo.playerMarkerZProbed = true
+        Debug.Trace("AutoWalk: GetGroundZ: ZProbed set to true (gravity).", 1)
+      endif
+    else
+      ; --- 3) RayCast down (fallback: 중력 낙하가 실패했을 때만) ---
+      float rayZ = RayCastGroundZ(x, y)
+      Debug.Trace("AutoWalk: GetGroundZ: raycast ground Z=" + rayZ, 1)
+      if IsValidZ(rayZ)
+        Debug.Notification("AutoWalk: DEBUG: Ground height by raycast: Z = " + rayZ)
+        ; navmesh와 raycast가 거의 일치(100 units = 1.905m)하면 정상으로 보고 확정
+        if IsValidZ(afterZ) && Math.Abs(afterZ - rayZ) < 100.0 && probeInfo
+          probeInfo.playerMarkerZProbed = true
+          Debug.Trace("AutoWalk: GetGroundZ: ZProbed set to true (navmesh~raycast).", 1)
+        endif
+        if IsValidZ(probeZ)
+          probeZ = Math.Min(probeZ, rayZ)
+        else
+          probeZ = rayZ
+        endif
+        lastGroundProbeMode = GROUND_PROBE_RAYCAST
+      endif
+    endif
+  endif
+
+  probeObject.Delete()
+  bGroundProbeInProgress = false
+
+  return probeZ
 EndFunction
 
-; Casts a ray straight down from high above the target and returns the terrain surface Z.
-; Returns -1.0 if the raycast is invalid or misses (e.g. the target cell is not loaded).
-Float Function RayCastGroundZ(float x, float y)
+; 중력 낙하로 지면 Z를 측정한다. probe를 (x, y, startZ)에 놓고 정지할 때까지 0.1초 간격으로 폴링한다.
+; (고정 Wait 대신 폴링이라 착지 즉시 반환되고, 높은 곳에서 떨어져도 잘리지 않는다.)
+; Havok은 attached 셀에서만 시뮬레이션되므로, 1초 안에 전혀 낙하하지 않으면 INVALID_Z를 반환한다.
+; floorZ 아래로 떨어지면(지형 관통) 또는 12초 안에 정지하지 않으면 INVALID_Z를 반환한다.
+Float Function DropProbeGroundZ(ObjectReference probe, float x, float y, float startZ, float floorZ)
+  probe.SetPosition(x, y, startZ)
+  probe.ApplyHavokImpulse(0.0, 0.0, -1.0, 1.0) ; 잠든 Havok 바디를 깨운다
+  float lastZ = probe.z
+  bool started = false
+  int stableCount = 0
+  int i = 0
+  while i < 120
+    Utility.Wait(0.1)
+    i += 1
+    float curZ = probe.z
+    if curZ < floorZ
+      Debug.Trace("AutoWalk: DropProbeGroundZ: fell below floor (" + curZ + " < " + floorZ + "), giving up.", 1)
+      return INVALID_Z
+    endif
+    if Math.Abs(lastZ - curZ) >= 2.0
+      started = true
+      stableCount = 0
+    elseif started
+      stableCount += 1
+      if stableCount >= 3
+        Debug.Trace("AutoWalk: DropProbeGroundZ: landed Z=" + curZ + " (start=" + startZ + ", " + (i * 0.1) + "s)", 1)
+        return curZ
+      endif
+    elseif i >= 10
+      Debug.Trace("AutoWalk: DropProbeGroundZ: probe did not fall in 1s (havok inactive?), giving up.", 1)
+      return INVALID_Z
+    endif
+    lastZ = curZ
+  endWhile
+  Debug.Trace("AutoWalk: DropProbeGroundZ: timed out without settling (Z=" + lastZ + ").", 1)
+  return INVALID_Z
+EndFunction
+
+; (x, y)가 플레이어 셀 기준 로드 그리드(uGridsToLoad=5 → ±2셀, 셀 크기 4096) 안에 있는지.
+; 프로브를 만들지 않고 목적지 셀의 attached 여부를 미리 판단하기 위한 가벼운 검사.
+bool Function IsWithinLoadedGrid(float x, float y)
+  if PlayerRef.IsInInterior()
+    return false
+  endif
+  int pcx = Math.Floor(PlayerRef.X / 4096.0)
+  int pcy = Math.Floor(PlayerRef.Y / 4096.0)
+  int dcx = Math.Floor(x / 4096.0)
+  int dcy = Math.Floor(y / 4096.0)
+  return Math.Abs(dcx - pcx) <= 2.0 && Math.Abs(dcy - pcy) <= 2.0
+EndFunction
+
+; Casts a single ray straight down from high above the target and returns the terrain surface Z.
+; Returns INVALID_Z if the raycast is invalid or misses (e.g. the target cell is not loaded).
+Float Function RayCastGroundZSingle(float x, float y)
   GardenOfEden3:RayCastParams rp = new GardenOfEden3:RayCastParams
   rp.fRayStartPosX = x
   rp.fRayStartPosY = y
@@ -1347,30 +1719,121 @@ Float Function RayCastGroundZ(float x, float y)
   rp.bCastDownward = true
   GardenOfEden3:RayCastResult rr = GardenOfEden3.RayCast(rp)
   if rr != None && rr.bValid && rr.bHasHit
-    Debug.Trace("AutoWalk: RayCastGroundZ: hit Z=" + rr.fHitPosZ + " (node=" + rr.sHitNode + ", dist=" + rr.fHitDistance + ")", 1)
+    Debug.Trace("AutoWalk: RayCastGroundZSingle: hit Z=" + rr.fHitPosZ + " (node=" + rr.sHitNode + ", dist=" + rr.fHitDistance + ")", 1)
     return rr.fHitPosZ
   endif
-  Debug.Trace("AutoWalk: RayCastGroundZ: no hit (valid=" + (rr != None && rr.bValid) + ").", 1)
-  return -1.0
+  Debug.Trace("AutoWalk: RayCastGroundZSingle: no hit (valid=" + (rr != None && rr.bValid) + ").", 1)
+  return INVALID_Z
+EndFunction
+
+; Casts several rays around (x, y) and returns the lowest ground Z.
+; Trees/structures typically hang above the terrain, so the lowest hit among
+; the center + surrounding rays is most likely the actual ground surface.
+Float Function RayCastGroundZ(float x, float y)
+  float[] zs = new Float[9]
+  int count = 0
+  float centerZ = RayCastGroundZSingle(x, y)
+  if IsValidZ(centerZ)
+    zs[count] = centerZ
+    count += 1
+  endif
+  float radius = 300.0; 300 units = 5.715m, enough to get around tree canopies and other structures
+  int ang = 0
+  while ang < 360
+    float rad = ang * 3.14159265 / 180.0
+    float px = x + radius * Math.Cos(rad)
+    float py = y + radius * Math.Sin(rad)
+    float hz = RayCastGroundZSingle(px, py)
+    if IsValidZ(hz)
+      zs[count] = hz
+      count += 1
+    endif
+    ang += 45
+  endWhile
+  if count == 0
+    Debug.Trace("AutoWalk: RayCastGroundZ: all rays missed, returning -1.", 1)
+    return INVALID_Z
+  endif
+  float min = zs[0]
+  int i = 1
+  while i < count
+    if zs[i] < min
+      min = zs[i]
+    endif
+    i += 1
+  endWhile
+  Debug.Trace("AutoWalk: RayCastGroundZ: hits=" + count + ", min Z=" + min, 1)
+  return min
 EndFunction
 
 ; Called while walking when the destination cell enters the loaded range.
 ; Re-probes the destination ground Z (navmesh may have failed at start for a remote
 ; navmesh hole; once the cell is loaded, RayCast can determine the exact terrain Z).
 ; Updates currentDestinationMarkerInfo and notifies AutoWalk to move the marker.
+;
+; 호출 빈도가 높으므로(도착 타이머 1~3초 + OnCellChange) 아래 조건이면 아무 일도 하지 않고 즉시 리턴한다:
+;   - 이미 확정(ZProbed: gravity 착지 / navmesh~raycast 일치 / marker fix)
+;   - 측정이 이미 진행 중
+;   - 목적지 셀이 아직 로드 그리드 밖 (gravity/raycast 모두 불가, navmesh는 출발 시 이미 측정함)
+;   - 목적지별 재측정 횟수(GROUND_REPROBE_MAX) 초과
+; 실제 측정은 CallFunctionNoWait으로 비동기 실행해 AutoWalk의 OnTimer를 막지 않는다.
 Function ReRequestGroundZ()
-  if !currentDestinationMarkerInfo
+  CustomDestinationMarkerInfo info = currentDestinationMarkerInfo
+  if !info || info.playerMarkerZProbed || bGroundProbeInProgress
     return
   endif
-  float newZ = RayCastGroundZ(currentDestinationMarkerInfo.playerMarkerX, currentDestinationMarkerInfo.playerMarkerY)
-  if newZ > -1.0
-    Debug.Trace("AutoWalk: ReRequestGroundZ: updated Z from " + currentDestinationMarkerInfo.playerMarkerZ + " to " + newZ, 1)
-    currentDestinationMarkerInfo.playerMarkerZ = newZ
-    currentDestinationMarkerInfo.playerMarkerZProbed = true
-    SendUpdateCustomDestination()
-  else
-    Debug.Trace("AutoWalk: ReRequestGroundZ: raycast did not hit, keeping Z=" + currentDestinationMarkerInfo.playerMarkerZ, 1)
+  if !IsWithinLoadedGrid(info.playerMarkerX, info.playerMarkerY)
+    return
   endif
+  if info != groundReprobeInfo
+    groundReprobeInfo = info
+    groundReprobeCount = 0
+  endif
+  if groundReprobeCount >= GROUND_REPROBE_MAX
+    return
+  endif
+  groundReprobeCount += 1
+  bGroundProbeInProgress = true
+  Debug.Trace("AutoWalk: ReRequestGroundZ: destination cell within loaded grid, re-probing (" + groundReprobeCount + "/" + GROUND_REPROBE_MAX + ")", 1)
+  CallFunctionNoWait("ReRequestGroundZAsync", None)
+EndFunction
+
+Function ReRequestGroundZAsync()
+  CustomDestinationMarkerInfo info = currentDestinationMarkerInfo
+  if !info
+    bGroundProbeInProgress = false
+    return
+  endif
+  float curZ = info.playerMarkerZ
+  float newZ = GetGroundZ(info.playerMarkerX, info.playerMarkerY, curZ)
+  ; 목적지 셀이 아직 attached가 아니었다면(셀 전환 직후 로딩 딜레이 등) 중력 낙하/RayCast를
+  ; 시도조차 못 한 것이므로 실패가 아니다. 재측정 횟수를 돌려줘 다음 타이머에서 다시 시도하게 한다.
+  ; (상한 GROUND_REPROBE_MAX는 attached 상태에서 실제로 측정했는데 실패한 경우에만 소모된다.)
+  if !lastGroundProbeAttached && info == groundReprobeInfo && groundReprobeCount > 0
+    groundReprobeCount -= 1
+    Debug.Trace("AutoWalk: ReRequestGroundZAsync: target cell not attached yet, attempt not counted (" + groundReprobeCount + "/" + GROUND_REPROBE_MAX + ")", 1)
+  endif
+  if info != currentDestinationMarkerInfo
+    ; 측정 중에 목적지가 바뀌었다(새 마커). 이 결과는 버린다.
+    Debug.Trace("AutoWalk: ReRequestGroundZAsync: destination changed during probe, discarding.", 1)
+  elseif !IsValidZ(newZ)
+    Debug.Trace("AutoWalk: ReRequestGroundZAsync: no ground Z obtained, keeping Z=" + curZ, 1)
+  else
+    float delta = newZ - curZ
+    ; RayCast 결과만 해당: 나무 캐노피 등은 지면보다 항상 높으므로 크게 위로 점프하는 값
+    ; (예: 1485 → 17781)은 오측정으로 무시한다. 중력 낙하 결과는 신뢰한다.
+    if delta > 3000.0 && lastGroundProbeMode == GROUND_PROBE_RAYCAST
+      Debug.Trace("AutoWalk: ReRequestGroundZAsync: ignoring implausible raycast upward jump " + curZ + " -> " + newZ, 1)
+    elseif Math.Abs(delta) < 16.0
+      ; 사실상 변화 없음 → 이벤트(마커 SetPosition / SetPlayerMapMarker)를 보내지 않는다.
+      Debug.Trace("AutoWalk: ReRequestGroundZAsync: Z unchanged (" + curZ + " -> " + newZ + "), mode=" + lastGroundProbeMode, 1)
+    else
+      Debug.Trace("AutoWalk: ReRequestGroundZAsync: updated Z " + curZ + " -> " + newZ + ", mode=" + lastGroundProbeMode + ", probed=" + info.playerMarkerZProbed, 1)
+      info.playerMarkerZ = newZ
+      SendUpdateCustomDestination(false, true)
+    endif
+  endif
+  bGroundProbeInProgress = false
 EndFunction
 
 ; Sets the player map marker at the specified worldspace and position.
