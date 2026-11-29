@@ -19,6 +19,13 @@ bool property bUseAnimationFootstepCheck = true auto hidden; MCM option
 Rochet2:EffortlessMovementControlQuestScript  EffortlessMovementControl = None
 
 InputEnableLayer AutoWalkInputLayer = None
+; 걷는 동안 VATS/전투(무기 꺼내기) 입력을 막는 레이어. AutoWalkInputLayer는 WalkSpeed 복원 시점(TIMER_RESTORE_WALK_SPEED)에
+; 삭제되므로 걷기 전체 기간 동안 유지되는 별도 레이어를 쓴다. PrepareForWalking()에서 만들고 CleanupAfterWalking()에서 지운다.
+; True Third Person(nexus 109159) 사용 시 걷는 도중 VATS 키로 무기가 drawn 상태가 되면 path finder가 혼란을 일으킨다.
+InputEnableLayer AutoWalkCombatInputLayer = None
+; 걷는 도중 무기가 drawn 상태가 됐을 때 강제 sheathe를 재시도하는 간격 (sheathe가 실패해도 매 틱 반복하지 않도록)
+float fLastWeaponSheatheTime = 0.0
+float fWeaponSheatheRetryInterval = 3.0 const
 
 int WalkSpeedSave = 0
 int TIMER_RESTORE_WALK_SPEED = 50 const
@@ -157,6 +164,8 @@ int validSampleCount = 0
 ; Footstep check 상태
 int property iFootstepCheckPhase = 0 auto hidden	; 0: not checking, 1: waiting for stabilize, 2: checking, 3: finished
 float fFootstepCheckStartTime = 0.0
+bool bFootstepCheckRateDropped = false	; 판정 구간 동안 발자국 rate가 기대치 아래로 떨어진 적이 있는지
+bool bFootstepCheckDeferred = false		; 이동 부족으로 판정 보류 중인지 (로그 중복 방지용)
 
 int iLastCheckedWalkSpeed = -1
 
@@ -422,21 +431,19 @@ Function PrepareForWalking()
 	; 걷기 시작 시 무기가 drawn 상태이면 Travel 패키지가 출발하지 못하고 제자리 걸음(걷기 루프)이
 	; 발생한다. 출발 전에 RaiderSheath idle로 무기를 강제로 sheath(holster) 상태로 전환한다.
 	if PlayerRef.IsWeaponDrawn()
-		; Fallout4.esm의 RaiderSheath idle (무기 집어넣기)
-		Idle sheatheIdle = Game.GetForm(0x00017ADD) as Idle
-		if sheatheIdle
-			Debug.Trace("AutoWalk: PrepareForWalking(): Weapon drawn at start. Forcing sheathe via RaiderSheath idle.", 1)
-			PlayerRef.PlayIdle(sheatheIdle)
-			; sheath 애니메이션이 끝나 IsWeaponDrawn이 false가 될 때까지 (최대 1초) 대기한다.
-			int iSheatheWait = 0
-			while PlayerRef.IsWeaponDrawn() && iSheatheWait < 10
-				Utility.Wait(0.1)
-				iSheatheWait += 1
-			endWhile
-			Debug.Trace("AutoWalk: PrepareForWalking(): After sheathe: IsWeaponDrawn=" + PlayerRef.IsWeaponDrawn(), 1)
-		endif
+		Debug.Trace("AutoWalk: PrepareForWalking(): Weapon drawn at start. Forcing sheathe.", 1)
+		_ForceSheatheWeapon()
 	endif
-	
+
+	; 걷는 동안 VATS/무기 꺼내기 입력을 막는다. (DrawWeapon=1 travel style에서는 무기를 든 채 걸어야 하므로 막지 않는다)
+	if AutoWalkCombatInputLayer == None && AutoWalkScript.DrawWeapon == 0
+		Debug.Trace("AutoWalk: PrepareForWalking(): Creating AutoWalkCombatInputLayer (VATS/fighting disabled)", 1)
+		AutoWalkCombatInputLayer = InputEnableLayer.Create()
+		AutoWalkCombatInputLayer.EnableVATS(false)
+		AutoWalkCombatInputLayer.EnableFighting(false)
+	endif
+	fLastWeaponSheatheTime = 0.0
+
 	; 발자국 이벤트가 지원되면 jitter 감지를 더 안정적으로 할 수 있다.
 	; 지원되지 않으면 다른 통계치에만 의존해야 한다. 
 	; 발자국 이벤트가 지원되지 않는 불리한 상황이라면 걷기 시작시 카메라를 정렬한다.
@@ -444,12 +451,14 @@ Function PrepareForWalking()
 	;       플레이어를 목적지 방향으로 정렬했지만, True Third Person(F4SE, nexus 109159)
 	;       처럼 weapon draw 상태에서도 카메라를 자유롭게 돌릴 수 있게 하는 모드가 등장했다. 그래서 항상 1인칭으로 강제 전환해
 	;       정렬한 뒤, TIMER_RESTORE_3RD_PERSON(2초)으로 3인칭으로 복귀한다.
-	if !AreAllFootstepChecksDone() || !IsFootstepSupported(0) || !IsFootstepSupported(1) || !IsFootstepSupported(2) || !IsFootstepSupported(3)
+	;
+	; 2026.11.1 걷기 시작시 무조건 First Person으로 강제 전환하도록 바꾼다. 목표물 또는 근접 navmesh와 반대방향을 바라보고 있을 경우 발생하는 진동 등 이상행동 예방.
+	;if !AreAllFootstepChecksDone() || !IsFootstepSupported(0) || !IsFootstepSupported(1) || !IsFootstepSupported(2) || !IsFootstepSupported(3)
 		if GardenOfEden.Is3rdPersonVisible()
 			Game.ForceFirstPerson()
 			StartTimer(2.0, TIMER_RESTORE_3RD_PERSON)
 		endif
-	endif
+	;endif
 
 	if bUseAnimationFootstepCheck
 		RegisterForAnimationEvent(PlayerRef, "FootLeft")
@@ -463,6 +472,16 @@ Function PrepareForWalking()
 				StartTimer(1.0, TIMER_RESTORE_WALK_SPEED)
 			else
 				Debug.Trace("AutoWalk: PrepareForWalking(): WalkSpeed set to 0 from " + WalkSpeedSave + ", walkspeed will not be restored until autowalk stop", 1)
+			endif
+		elseif AutoWalkScript.Sneak == 1
+			; 은신(sneak) 모드로 출발하면 발자국 진단을 이번 걷기에서는 하지 않는다.
+			; - 은신 애니메이션은 발자국 rate가 서서 걷기와 달라 진단 결과가 오염된다.
+			; - 진단이 WalkSpeed를 1/3으로 바꾸면 은신 상태에서는 IsRunning()이 계속 false라
+			;   phase 1에서 영원히 진행되지 않고(IsRunning != ExpectedRunning) 진단 중에는 Sneak 키도 무시되어 빠져나올 수 없었다.
+			; 진단은 은신하지 않은 다음 걷기에서 수행한다.
+			Debug.Trace("AutoWalk: PrepareForWalking(): Sneak mode. Postponing footstep check until a non-sneak walk.", 1)
+			if IsOverEncumbered()
+				_ChangeWalkSpeed(0)
 			endif
 		else
 			bool bOver = IsOverEncumbered()
@@ -511,6 +530,7 @@ Function CleanupAfterWalking()
 		CancelTimer(TIMER_RESTORE_WALK_SPEED)
 		CancelTimer(TIMER_RESTORE_3RD_PERSON)
 		CancelTimer(TIMER_OVER_ENCUMBRANCE_CHECK)
+		_DeleteCombatInputLayer()
 		return
 	endif
 
@@ -557,6 +577,7 @@ Function CleanupAfterWalking()
 		AutoWalkInputLayer.Delete()
 		AutoWalkInputLayer = None
 	endif
+	_DeleteCombatInputLayer()
 
 	UnregisterForAnimationEvent(PlayerRef, "FootLeft")
 	UnregisterForAnimationEvent(PlayerRef, "FootRight")
@@ -571,6 +592,15 @@ Function StartMonitoring()
 	ResetPositionHistory()
 	ResetFootstepCounters()
 	fMonitorStartTime = lastSampleTime
+	; 샘플 창을 비웠으므로 측정 중(phase 2)이던 발자국 진단도 처음부터 다시 잰다.
+	; 시작 시각을 그대로 두면 창이 다시 차는 동안(약 5초) _ProcessFootstepCheck()가 호출되지 않다가
+	; 'interrupted by pause' 판정(경과 > fFootstepCheckDuration*2)에 걸려 진단이 조용히 끝나 버린다.
+	; (ResetPathing 후 진단이 이어지지 않고 WalkSpeed가 진단용 속도로 남으며 Forward/Back 키가 풀리던 문제)
+	if iFootstepCheckPhase == 2
+		Debug.Trace("AutoWalk: [MONITOR] StartMonitoring(): Footstep check in progress. Restarting check from phase 1.", 1)
+		iFootstepCheckPhase = 1
+		fFootstepCheckStartTime = 0.0
+	endif
 	; ResetPathingTryCount/LastResetPathingTime는 여기서 초기화하지 않는다.
 	; 지터 감지 후 +=1 직후 이 함수가 호출되어 카운트가 매번 0으로 리셋된다. 초기화는 PrepareForWalking()에서만 수행.
 	CancelTimer(TIMER_MONITOR_JITTER)
@@ -596,6 +626,90 @@ EndFunction
 Function ResetFootstepCheckPhase()
 	iFootstepCheckPhase = 0
 	fFootstepCheckStartTime = 0.0
+EndFunction
+
+; 진행 중인 발자국 진단을 중단하고, 진단 때문에 바꿔둔 WalkSpeed를 유저 설정으로 되돌린다.
+; (이미 통과한 속도의 결과는 지우지 않는다. 결과는 완료 시점에만 기록되므로 진행 중이던 속도는 다음 걷기에서 다시 진단한다)
+; bResetPathing: 속도를 되돌린 뒤 길찾기를 재시작할지. 호출자가 곧바로 RESTARTING으로 Scene을 재시작한다면 false.
+Function AbortFootstepCheck(bool bResetPathing)
+	if iFootstepCheckPhase == 0
+		return
+	endif
+	Debug.Trace("AutoWalk: [MONITOR] AbortFootstepCheck(): phase=" + iFootstepCheckPhase + ", WalkSpeed=" + AutoWalkScript.WalkSpeed + ", WalkSpeedSave=" + WalkSpeedSave + ", bWalkSpeedRestoreScheduled=" + bWalkSpeedRestoreScheduled, 1)
+	ResetFootstepCheckPhase()
+	; 과적 중 진단(bWalkSpeedRestoreScheduled=false)이면 WalkSpeed 0 강제를 유지해야 하므로 되돌리지 않는다.
+	if !bWalkSpeedRestoreScheduled
+		return
+	endif
+	; TIMER_RESTORE_WALK_SPEED와 같은 복원을 즉시 수행한다.
+	bWalkSpeedRestoreScheduled = false
+	CancelTimer(TIMER_RESTORE_WALK_SPEED)
+	if AutoWalkInputLayer != None
+		AutoWalkInputLayer.EnableRunning(true)
+		AutoWalkInputLayer.EnableSprinting(true)
+		AutoWalkInputLayer.Delete()
+		AutoWalkInputLayer = None
+	endif
+	if AutoWalkScript.WalkSpeed != WalkSpeedSave
+		Debug.Trace("AutoWalk: [MONITOR] AbortFootstepCheck(): Restoring WalkSpeed to " + WalkSpeedSave, 1)
+		AutoWalkScript.WalkSpeed = WalkSpeedSave
+		if bResetPathing
+			ResetPathing(force1stPerson = false, withIdle = false)
+		endif
+	endif
+EndFunction
+
+Function _DeleteCombatInputLayer()
+	if AutoWalkCombatInputLayer != None
+		Debug.Trace("AutoWalk: Deleting AutoWalkCombatInputLayer", 1)
+		AutoWalkCombatInputLayer.EnableVATS(true)
+		AutoWalkCombatInputLayer.EnableFighting(true)
+		AutoWalkCombatInputLayer.Delete()
+		AutoWalkCombatInputLayer = None
+	endif
+EndFunction
+
+; RaiderSheath idle로 무기를 강제로 집어넣고, IsWeaponDrawn()이 false가 될 때까지 최대 1초 기다린다.
+; 집어넣었으면 true.
+bool Function _ForceSheatheWeapon()
+	; Fallout4.esm의 RaiderSheath idle (무기 집어넣기)
+	Idle sheatheIdle = Game.GetForm(0x00017ADD) as Idle
+	if !sheatheIdle
+		return false
+	endif
+	PlayerRef.PlayIdle(sheatheIdle)
+	int iSheatheWait = 0
+	while PlayerRef.IsWeaponDrawn() && iSheatheWait < 10
+		Utility.Wait(0.1)
+		iSheatheWait += 1
+	endWhile
+	Debug.Trace("AutoWalk: _ForceSheatheWeapon(): After sheathe: IsWeaponDrawn=" + PlayerRef.IsWeaponDrawn() + ", waited=" + (iSheatheWait * 0.1) + "s", 1)
+	return !PlayerRef.IsWeaponDrawn()
+EndFunction
+
+; 걷는 도중 무기가 drawn 상태가 되면(VATS 키, 다른 모드 등) True Third Person 환경에서 path finder가
+; 제자리 걸음/혼란을 일으킨다. 입력 레이어로 막지 못한 경우를 위한 안전망: 무기를 집어넣고 길찾기를 재시작한다.
+; 처리했으면 true (이 틱의 나머지 샘플링은 건너뛴다).
+bool Function TryRecoverFromWeaponDrawn()
+	if AutoWalkScript.DrawWeapon != 0 || !PlayerRef.IsWeaponDrawn()
+		return false
+	endif
+	float now = Utility.GetCurrentRealTime()
+	if now - fLastWeaponSheatheTime < fWeaponSheatheRetryInterval
+		return false
+	endif
+	fLastWeaponSheatheTime = now
+	Debug.Trace("AutoWalk: [MONITOR] " + _Stamp() + " Weapon drawn while walking. Forcing sheathe and resetting pathing.", 1)
+	StopMonitoring()
+	; AI 패키지가 걸려 있으면 sheathe idle이 무시될 수 있으므로 잠시 AI 제어를 푼다. (ResetPathing()이 다시 건다)
+	Game.SetPlayerAIDriven(false)
+	PlayerRef.EvaluatePackage(true)
+	_ForceSheatheWeapon()
+	ResetPathing(force1stPerson = false, withIdle = false)
+	if AutoWalkScript.IsWalking()
+		StartMonitoring()
+	endif
+	return true
 EndFunction
 
 ; 로그 정렬용 공통 태그. t는 MonitorData.sampleTime과 같은 시계(Utility.GetCurrentRealTime)다.
@@ -635,6 +749,7 @@ int EXECUTE_SAMPLE_RESULT_CONTINUE = -1 const
 int EXECUTE_SAMPLE_RESULT_JITTER_DETECTED = 1 const
 int EXECUTE_SAMPLE_RESULT_WALK_SPEED_CHANGED = 2 const
 int EXECUTE_SAMPLE_RESULT_FOOTSTEP_CHECKS_COMPLETE = 4 const
+int EXECUTE_SAMPLE_RESULT_FOOTSTEP_CHECK_ABORTED = 5 const
 
 ; ------------------------------------------------------------------------------
 ; 디버그: 사용자가 화면에서 지터("Crazy Dance")를 시각적으로 인지한 순간 MCM 핫키로 호출됨.
@@ -958,13 +1073,16 @@ MonitorResult Function ExecuteSample(int walkSpeed, bool bIsSneaking, bool bIsRu
 	endif
 
 	; Footstep capability check
-	int footstepResultCode = _ProcessFootstepCheck(walkSpeed, bIsRunning, distancePerSec, yawDeltaPerSec, leftRatePerSec, rightRatePerSec, currentSampleIndex)
+	int footstepResultCode = _ProcessFootstepCheck(walkSpeed, bIsSneaking, bIsRunning, distancePerSec, yawDeltaPerSec, leftRatePerSec, rightRatePerSec, currentSampleIndex)
 	if footstepResultCode >= 0 && footstepResultCode <= 3
 		result.resultCode = EXECUTE_SAMPLE_RESULT_WALK_SPEED_CHANGED
 		result.newWalkSpeed = footstepResultCode
 		return result
 	elseif footstepResultCode == 4
 		result.resultCode = EXECUTE_SAMPLE_RESULT_FOOTSTEP_CHECKS_COMPLETE
+		return result
+	elseif footstepResultCode == EXECUTE_SAMPLE_RESULT_FOOTSTEP_CHECK_ABORTED
+		result.resultCode = EXECUTE_SAMPLE_RESULT_FOOTSTEP_CHECK_ABORTED
 		return result
 	endif
 
@@ -1242,48 +1360,83 @@ Function _CheckFootstepBurst(float deltaTime, bool bCheckLimp)
 	endif
 EndFunction
 
-; FootstepCheckDuration 동안 minExpectedFootstepRate 이하로 떨어진 적이 없으면 footstep 이벤트를 지원하는 것으로 판단
-var[] Function _CheckFootstep(float leftRatePerSec, float rightRatePerSec, float minExpectedFootstepRate)
+; 이동평균 창(sampleHistory) 안에서 가장 느린 샘플의 속도. 샘플이 없으면 -1.0.
+; 창 평균만 보면 막 멈춰 서기 시작한 순간에도 평균이 높게 나오므로, 발자국 진단의 이동 판정에 함께 쓴다.
+float Function _GetSlowestSampleSpeed()
+	float slowestSampleSpeed = -1.0
+	int idx = 0
+	int i = 0
+	while i < validSampleCount
+		idx = (sampleHistoryIndex - 1 - i + iSampleHistorySize) % iSampleHistorySize
+		if slowestSampleSpeed < 0.0 || sampleHistory[idx].speed < slowestSampleSpeed
+			slowestSampleSpeed = sampleHistory[idx].speed
+		endif
+		i += 1
+	endWhile
+	return slowestSampleSpeed
+EndFunction
+
+; 연속으로 이동한 FootstepCheckDuration 동안 발자국 rate가 minExpectedFootstepRate 아래로 떨어진 적이 없으면
+; footstep 이벤트를 지원하는 것으로 판단한다.
+; 잘못된 navmesh 등으로 제자리에 멈춰 선 동안은 발자국이 없는 것이 정상이므로 판정하지 않는다. 이동평균 창 안에
+; 정지 샘플이 하나라도 섞여 있으면 rate가 희석되므로, 창 전체가 이동 샘플로 채워질 때까지 판정 구간을 다시 시작한다.
+; (이전에는 멈춰 선 상태의 낮은 rate로 '미지원'을 확정해 ModLocalData에 영구 저장하는 문제가 있었다.)
+var[] Function _CheckFootstep(float leftRatePerSec, float rightRatePerSec, float minExpectedFootstepRate, float distancePerSec, float minDistancePerSec)
 	var[] result = new var[2]
 	result[0] = False	; bChecked
 	result[1] = False	; bFootstepSupported
 
-	if validSampleCount < 2; 이미 ExecuteSample()에서 체크를 하고 있지만 newestIndex/secondNewestIndex 참조 오류를 차단한다는 의미
+	if validSampleCount < 2; 이미 ExecuteSample()에서 체크를 하고 있지만 sampleHistory 참조 오류를 차단한다는 의미
 		Debug.Trace("AutoWalk: [_CheckFootstep] Not enough samples for footstep check. validSampleCount=" + validSampleCount + ", required=" + iSampleHistorySize, 1)
 		return result
 	endif
 
-	string walkRunAnimationName = GetFootstepAnimationName(iLastCheckedWalkSpeed)
+	; 이동 부족 판정: 창 평균 속도 + 창 안의 샘플별 속도
+	float slowestSampleSpeed = _GetSlowestSampleSpeed()
 
-	if Utility.GetCurrentRealTime() - fFootstepCheckStartTime >= fFootstepCheckDuration; TODO: 조건 추가 '실제 타당한 거리를 이동을 했을 경우에만'
-		result[0] = true
-		if leftRatePerSec >= minExpectedFootstepRate && rightRatePerSec >= minExpectedFootstepRate
-			result[1] = true
-			Debug.Trace("AutoWalk: [_CheckFootstep] Footstep check passed. WalkSpeed=" + iLastCheckedWalkSpeed + ", LeftRate=" + leftRatePerSec + ", RightRate=" + rightRatePerSec, 1)
-		else
-			result[1] = false
-			Debug.Notification("AutoWalk: " + walkRunAnimationName + " animation does not support footstep event.")
+	float now = Utility.GetCurrentRealTime()
+	if distancePerSec < minDistancePerSec || slowestSampleSpeed < minDistancePerSec
+		; 판정 보류. 판정 구간을 지금부터 다시 시작한다.
+		; (시작 시각을 갱신하므로 _ProcessFootstepCheck()의 'interrupted by pause' 리셋에도 걸리지 않고, 이동이 재개될 때까지 대기한다.)
+		if !bFootstepCheckDeferred
+			Debug.Trace("AutoWalk: [_CheckFootstep] Deferred: insufficient movement. WalkSpeed=" + iLastCheckedWalkSpeed + ", DistancePerSec=" + distancePerSec + ", SlowestSampleSpeed=" + slowestSampleSpeed + ", MinDistancePerSec=" + minDistancePerSec + ", LeftRate=" + leftRatePerSec + ", RightRate=" + rightRatePerSec, 1)
+			bFootstepCheckDeferred = true
 		endif
+		fFootstepCheckStartTime = now
+		bFootstepCheckRateDropped = false
+		return result
+	endif
+	if bFootstepCheckDeferred
+		Debug.Trace("AutoWalk: [_CheckFootstep] Movement resumed. Restarting footstep check window. WalkSpeed=" + iLastCheckedWalkSpeed + ", DistancePerSec=" + distancePerSec + ", SlowestSampleSpeed=" + slowestSampleSpeed, 1)
+		bFootstepCheckDeferred = false
 	endif
 
-	int newestIndex = (sampleHistoryIndex - 1 + iSampleHistorySize) % iSampleHistorySize
-	int secondNewestIndex = (sampleHistoryIndex - 2 + iSampleHistorySize) % iSampleHistorySize
-	if (sampleHistory[newestIndex].distance < 1.0 || sampleHistory[secondNewestIndex].distance < 1.0)
-		result[0] = false; 체크 실패로 판단. 다음 타이머 틱에서 다시 체크하거나 ExecuteSample()에서 EXECUTE_SAMPLE_RESULT_JITTER_DETECTED -> ResetPathing() 후 샘플링 재시작 후 다시 체크. TODO: 이걸로 이동평균에 징후가 나타나기 전 감지하여 오염방지 할 수 있는지 확인
-		result[1] = false
-		Debug.Trace("AutoWalk: [_CheckFootstep] Footstep check failed due to insufficient movement. WalkSpeed=" + iLastCheckedWalkSpeed + ", LeftRate=" + leftRatePerSec + ", RightRate=" + rightRatePerSec, 1)
-		Debug.Notification("AutoWalk: DEBUG:" + walkRunAnimationName + " animation check failed due to insufficient movement.")
-	elseif leftRatePerSec < minExpectedFootstepRate || rightRatePerSec < minExpectedFootstepRate
-		result[0] = true
-		result[1] = false
+	; 판정 구간 동안 한 번이라도 rate가 떨어지면 기록해 둔다.
+	if leftRatePerSec < minExpectedFootstepRate || rightRatePerSec < minExpectedFootstepRate
+		if !bFootstepCheckRateDropped
+			Debug.Trace("AutoWalk: [_CheckFootstep] Footstep rate dropped while moving. WalkSpeed=" + iLastCheckedWalkSpeed + ", LeftRate=" + leftRatePerSec + ", RightRate=" + rightRatePerSec + ", MinExpectedRate=" + minExpectedFootstepRate + ", DistancePerSec=" + distancePerSec, 1)
+		endif
+		bFootstepCheckRateDropped = true
+	endif
+
+	if now - fFootstepCheckStartTime < fFootstepCheckDuration
+		return result
+	endif
+
+	result[0] = true
+	result[1] = !bFootstepCheckRateDropped
+	if result[1]
+		Debug.Trace("AutoWalk: [_CheckFootstep] Footstep check passed. WalkSpeed=" + iLastCheckedWalkSpeed + ", LeftRate=" + leftRatePerSec + ", RightRate=" + rightRatePerSec, 1)
+	else
 		Debug.Trace("AutoWalk: [_CheckFootstep] Footstep check failed. WalkSpeed=" + iLastCheckedWalkSpeed + ", LeftRate=" + leftRatePerSec + ", RightRate=" + rightRatePerSec, 1)
+		Debug.Notification("AutoWalk: " + GetFootstepAnimationName(iLastCheckedWalkSpeed) + " animation does not support footstep event.")
 	endif
-
 	return result
 EndFunction
 
-; return -1: continue, 0-3: restart monitoring with new WalkSpeed, 4: footstep checks complete, restore WalkSpeed
-int Function _ProcessFootstepCheck(int walkSpeed, bool bIsRunning, float distancePerSec, float yawDeltaPerSec, float leftRatePerSec, float rightRatePerSec, int currentSampleIndex)
+; return -1: continue, 0-3: restart monitoring with new WalkSpeed, 4: footstep checks complete, restore WalkSpeed,
+;        5(EXECUTE_SAMPLE_RESULT_FOOTSTEP_CHECK_ABORTED): check aborted (sneaking), caller must call AbortFootstepCheck()
+int Function _ProcessFootstepCheck(int walkSpeed, bool bIsSneaking, bool bIsRunning, float distancePerSec, float yawDeltaPerSec, float leftRatePerSec, float rightRatePerSec, int currentSampleIndex)
 	if PlayerRef.IsInCombat()
 		; 전투 중에는 패키지가 Travel 애니메이션(걷기)을 강제해 WalkSpeed 변경이 반영되지 않고
 		; 발자국 rate도 걷기(0) 기준으로 잘못 측정된다. 진행 중이던 발자국 진단을 즉시 중단한다.
@@ -1302,6 +1455,17 @@ int Function _ProcessFootstepCheck(int walkSpeed, bool bIsRunning, float distanc
 		return EXECUTE_SAMPLE_RESULT_CONTINUE
 	endif
 
+	; 은신 중에는 발자국 rate가 달라 진단할 수 없고, WalkSpeed 1/3에서는 IsRunning()이 계속 false라 phase 1에서 멈춘다.
+	; - 은신 모드(Sneak=1)이거나 측정 중(phase 2)이면 진단을 중단하고 유저 WalkSpeed로 되돌린다.
+	; - phase 1인데 Sneak=0이면 출발 직후 ReservePlayer()가 은신을 풀기 전일 수 있으므로 풀릴 때까지 기다린다.
+	if bIsSneaking && (iFootstepCheckPhase == 1 || iFootstepCheckPhase == 2)
+		if iFootstepCheckPhase == 2 || AutoWalkScript.Sneak == 1
+			Debug.Trace("AutoWalk: [MONITOR] Player is sneaking during footstep check. Aborting check. phase=" + iFootstepCheckPhase + ", Sneak=" + AutoWalkScript.Sneak, 1)
+			return EXECUTE_SAMPLE_RESULT_FOOTSTEP_CHECK_ABORTED
+		endif
+		return EXECUTE_SAMPLE_RESULT_CONTINUE
+	endif
+
 	; 과적 중에는 WalkSpeed 0 외의 속도로 진단을 진행하지 않는다. (걷기는 그 속도에서 가능)
 	if bOverEncumbered && walkSpeed != 0
 		return EXECUTE_SAMPLE_RESULT_CONTINUE
@@ -1310,20 +1474,26 @@ int Function _ProcessFootstepCheck(int walkSpeed, bool bIsRunning, float distanc
 	if iFootstepCheckPhase > 0 && fFootstepCheckStartTime > 0.0
 		float elapsed = Utility.GetCurrentRealTime() - fFootstepCheckStartTime
 		if elapsed > fFootstepCheckDuration * 2.0
-			Debug.Trace("AutoWalk: [MONITOR] Footstep check interrupted by pause, resetting.", 1)
+			; 진단을 버리면(phase 0) WalkSpeed가 진단용 속도로 남고 키 입력 제한도 풀리므로, 버리지 않고 phase 1부터 다시 잰다.
+			Debug.Trace("AutoWalk: [MONITOR] Footstep check interrupted by pause. Restarting check from phase 1. elapsed=" + elapsed, 1)
 			fFootstepCheckStartTime = 0.0
-			iFootstepCheckPhase = 0
+			iFootstepCheckPhase = 1
 		endif
 	endif
 
 	if iFootstepCheckPhase == 1
 		float minDistance = GetFootstepCheckMinDistance(walkSpeed)
-		if distancePerSec >= minDistance && yawDeltaPerSec < 10.0
+		; 창 평균뿐 아니라 창 안의 모든 샘플이 이동 중이어야 진단을 시작한다.
+		; 평균만 보면 막 멈춰 서기 시작한 순간(최신 샘플 이동거리 2.4, 창 평균 65)에 phase 2로 넘어가
+		; 시작하자마자 _CheckFootstep()이 이동 부족으로 보류하고, 그대로 지터 -> ResetPathing으로 이어졌다.
+		; (Papyrus.0.log 2026-11-29 17:17:54, gen=951) phase 2의 _CheckFootstep()과 같은 기준을 쓴다.
+		float slowestSampleSpeed = _GetSlowestSampleSpeed()
+		if distancePerSec >= minDistance && slowestSampleSpeed >= minDistance && yawDeltaPerSec < 10.0
 			if bIsRunning == GetExpectedRunning(walkSpeed)
 				string walkRunAnimationName = GetFootstepAnimationName(walkSpeed)
 				Debug.Notification("AutoWalk: Footstep check in progress, please wait...")
 				iFootstepCheckPhase = 2
-				Debug.Trace("AutoWalk: [MONITOR] Footstep check started for WalkSpeed=" + walkSpeed + ". MinDistance=" + minDistance + ", DistancePerSec=" + distancePerSec + ", YawDeltaPerSec=" + yawDeltaPerSec, 1)
+				Debug.Trace("AutoWalk: [MONITOR] Footstep check started for WalkSpeed=" + walkSpeed + ". MinDistance=" + minDistance + ", DistancePerSec=" + distancePerSec + ", SlowestSampleSpeed=" + slowestSampleSpeed + ", YawDeltaPerSec=" + yawDeltaPerSec, 1)
 			else
 				; 방향전환 중일때 IsRunning이 일시적으로 ExpectedRunning과 반대로 나오는 경우가 있다. 문제로 보아야 하나? 일단 무시하고 진행. 로그는 남긴다.
 				Debug.Trace("AutoWalk: [MONITOR] Footstep check skipped due to unexpected player state. WalkSpeed=" + walkSpeed + ", IsRunning=" + bIsRunning + ", ExpectedRunning=" + GetExpectedRunning(walkSpeed), 1)
@@ -1338,8 +1508,10 @@ int Function _ProcessFootstepCheck(int walkSpeed, bool bIsRunning, float distanc
 		if !IsFootstepCheckDone(walkSpeed)
 			if fFootstepCheckStartTime == 0.0
 				fFootstepCheckStartTime = Utility.GetCurrentRealTime()
+				bFootstepCheckRateDropped = false
+				bFootstepCheckDeferred = false
 			endif
-			var[] footstepCheckResult = _CheckFootstep(leftRatePerSec, rightRatePerSec, GetExpectedFootstepRate(walkSpeed))
+			var[] footstepCheckResult = _CheckFootstep(leftRatePerSec, rightRatePerSec, GetExpectedFootstepRate(walkSpeed), distancePerSec, GetFootstepCheckMinDistance(walkSpeed))
 			if walkSpeed == 0
 				bWalkFootstepChecked = footstepCheckResult[0]
 				bWalkFootstepSupported = footstepCheckResult[1]
@@ -1421,6 +1593,22 @@ Event OnTimer(int timerID)
 		if TryStopForCombat()
 			return
 		endif
+		; NPC 대화 중에는 플레이어가 멈춰 있으므로 지터로 오판정해 ResetPathing()(SetPlayerAIDriven 토글)을
+		; 부르면 대화가 끊긴다. 정지 처리는 AutoWalk의 DialogueMenu 이벤트가 하므로 여기서는 샘플링만 건너뛴다.
+		if UI.IsMenuOpen("DialogueMenu")
+			Debug.Trace("AutoWalk: [MONITOR] " + _Stamp() + " In dialogue. Skipping sample.", 1)
+			if AutoWalkScript.TryStopForDialogue()
+				return
+			endif
+			if AutoWalkScript.IsWalking()
+				StartTimer(fMonitorInterval, TIMER_MONITOR_JITTER)
+			endif
+			return
+		endif
+		; 걷는 도중 무기가 drawn 상태가 됐으면 집어넣고 길찾기를 재시작한다. (True Third Person 대응)
+		if TryRecoverFromWeaponDrawn()
+			return
+		endif
 		; 과적 안전망 폴링: OnItemAdded/OnItemRemoved 이벤트만으로는 다른 모드 디버프가 CarryWeight 임계값을
 		; 바꾸는 경우를 감지하지 못하므로, 걷는 동안엔 fEncumbranceCheckInterval마다 한 번씩만 재계산한다.
 		; 여기서의 비교는 단순 시간 차이라 매 틱 저렴하고, GetInventoryWeight()는 간격마다만 호출된다.
@@ -1496,6 +1684,13 @@ Event OnTimer(int timerID)
 			if AutoWalkScript.IsWalking()
 				StartMonitoring()
 			endif
+		elseif rc == EXECUTE_SAMPLE_RESULT_FOOTSTEP_CHECK_ABORTED
+			Debug.Notification("AutoWalk: Footstep check postponed - not available while sneaking.")
+			StopMonitoring()
+			AbortFootstepCheck(bResetPathing = AutoWalkScript.IsWalking())
+			if AutoWalkScript.IsWalking()
+				StartMonitoring()
+			endif
 		elseif rc == EXECUTE_SAMPLE_RESULT_FOOTSTEP_CHECKS_COMPLETE
 			Debug.Trace("AutoWalk: OnTimer: Footstep checks complete. Restoring WalkSpeed.", 1)
 			Debug.Notification("AutoWalk: Footstep checks complete.")
@@ -1565,6 +1760,14 @@ function ResetPathing(bool force1stPerson = false, bool withIdle = false)
 		PlayerRef.PlayIdle(IdleStop)
 		Utility.Wait(0.5)
 	endIf
+
+	; 메뉴(Pip-Boy 등)가 열린 상태에서 SetPlayerAIDriven(true)를 하면 메뉴를 닫을 수 없게 된다.
+	; 메뉴가 닫힐 때까지 기다린다. (Utility.Wait()는 메뉴 모드에서 시간이 흐르지 않는다.)
+	; NPC 대화(DialogueMenu) 중에도 마찬가지로 SetPlayerAIDriven(true)를 하면 대화가 끊기므로 함께 기다린다.
+	; (대화가 시작되면 AutoWalk가 걷기를 정지하므로 대기가 끝나면 아래 가드에서 빠져나간다.)
+	while Utility.IsInMenuMode() || UI.IsMenuOpen("DialogueMenu")
+		Utility.Wait(0.1)
+	endWhile
 
 	; 위의 대기 중 락이 풀린 사이 정지 처리가 끝났을 수 있으므로 다시 확인한다.
 	if !bIsPreparedForWalking

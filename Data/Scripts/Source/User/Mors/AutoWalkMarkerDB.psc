@@ -1681,7 +1681,7 @@ Float Function DropProbeGroundZ(ObjectReference probe, float x, float y, float s
       stableCount = 0
     elseif started
       stableCount += 1
-      if stableCount >= 3
+      if stableCount >= 6; 6=뭔가에 부딪혀 튄 다음 굴러 떨어질 시간을 충분히 줘본다
         Debug.Trace("AutoWalk: DropProbeGroundZ: landed Z=" + curZ + " (start=" + startZ + ", " + (i * 0.1) + "s)", 1)
         return curZ
       endif

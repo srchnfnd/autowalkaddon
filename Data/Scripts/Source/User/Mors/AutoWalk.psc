@@ -139,6 +139,9 @@ float arrivalCheckInterval = 3.0
 
 bool bContinueWalkingToCustomMarker = false
 
+string DIALOGUE_MENU = "DialogueMenu" const
+bool bDialogueDuringStart = false ; 출발 준비(PrepareForWalking) 중 대화 시작 감지용
+
 Mors:AutoWalkMarkerDB Property MarkerDBScript Auto const 
 Mors:AWR_ThreatDetector Property ThreatDetectorScript Auto const 
 Mors:AWR_DstMenu property AWR_DstMenuScript const auto
@@ -344,7 +347,14 @@ event OnControlDown(string _ctl)
 		Debug.Notification("AutoWalk: Jitter state marked.")
 		AWR_JitterMonitor.MarkJitterObserved()
 	else
-		if AWR_JitterMonitor.iFootstepCheckPhase > 0
+		if AWR_JitterMonitor.iFootstepCheckPhase > 0 && _ctl == "Sneak" && GetState() != "STOPPING" && GetState() != "STOPPED"
+			; Sneak 키까지 막으면 은신 상태로 진단이 겹쳤을 때 은신에서 빠져나올 수 없다.
+			; 은신 전환은 허용하되, 진단 결과가 오염되지 않도록 진단을 먼저 중단하고 WalkSpeed를 유저 설정으로 되돌린다.
+			; (아래 RESTARTING에서 Scene을 재시작하므로 ResetPathing은 하지 않는다)
+			Debug.Trace("AutoWalk: OnControlDown(): Sneak pressed during footstep check. Aborting footstep check.", 1)
+			Debug.Notification("AutoWalk: Footstep check postponed.")
+			AWR_JitterMonitor.AbortFootstepCheck(false)
+		elseif AWR_JitterMonitor.iFootstepCheckPhase > 0
 			Debug.Trace("AutoWalk: OnControlDown(): Footstep check in progress, ignoring input.", 1)
 			Debug.Notification("AutoWalk: Footstep check in progress, please wait.")
 			return
@@ -408,6 +418,24 @@ endEvent
 function OnCombatClearWaitResult(int resultCode)
     if resultCode == ThreatDetectorScript.AWR_WAIT_OK()
         ; resume autowalk
+		; 단축키를 누른 뒤 여기까지 오는 사이(로드 직후 MarkerDB 작업 등으로 수 초 걸릴 수 있음)에 Pip-Boy를 열면
+		; 메뉴가 열린 채로 PrepareForWalking() -> ResetPathing()의 SetPlayerAIDriven(true)가 실행되어
+		; Pip-Boy를 닫을 수 없게 된다. 메뉴가 닫힐 때까지 출발을 미룬다.
+		; (Utility.Wait()는 메뉴 모드에서 시간이 흐르지 않으므로 메뉴가 닫힌 뒤에 반환된다.)
+		if Utility.IsInMenuMode()
+			Debug.Trace("AutoWalk: OnCombatClearWaitResult(): In menu mode. Waiting for menu to close before starting...", 1)
+			while Utility.IsInMenuMode()
+				Utility.Wait(0.1)
+			endWhile
+			Debug.Trace("AutoWalk: OnCombatClearWaitResult(): Menu closed. state=" + GetState(), 1)
+		endif
+		; 전투 정리 대기 중에 NPC가 말을 걸어 대화가 시작됐으면 출발하지 않는다.
+		; (대화 중에 SetPlayerAIDriven(true)로 Travel 패키지를 걸면 대화가 끊기거나 플레이어가 대화 상대를 두고 걸어가 버린다.)
+		if IsPlayerInDialogue()
+			Debug.Trace("AutoWalk: OnCombatClearWaitResult(): Player is in dialogue. Not starting.", 1)
+			Debug.Notification("AutoWalk: Can't start walking during a conversation.")
+			return
+		endif
 		if DstMarker.GetReference()
 			Debug.Notification("Walking to "+ dstName)
 			bStopNotification = true
@@ -417,6 +445,8 @@ function OnCombatClearWaitResult(int resultCode)
 			RegisterForRemoteEvent(MorsAW_Scene, "OnBegin")
 			RegisterForRemoteEvent(MorsAW_Scene, "OnEnd")
 			RegisterForCustomEvent(AWR_JitterMonitor, "MonitoringStopped")
+			bDialogueDuringStart = false
+			RegisterForMenuOpenCloseEvent(DIALOGUE_MENU)
 			if MorsAW_Scene.IsPlaying()
 				Debug.Trace("AutoWalk: OnCombatClearWaitResult(): RESTARTING", 1)
 				BeginNewWalkGeneration()
@@ -425,6 +455,16 @@ function OnCombatClearWaitResult(int resultCode)
 				Debug.Trace("AutoWalk: OnCombatClearWaitResult(): STARTING", 1)
 				StopReason = ""
 				AWR_JitterMonitor.PrepareForWalking()
+				; PrepareForWalking()은 의자에서 일어나기/무기 집어넣기 등으로 수 초 걸릴 수 있다.
+				; 그 사이 대화가 시작됐으면(bWalking=false라 TryStopForDialogue가 막지 못함) 출발을 취소한다.
+				if bDialogueDuringStart || IsPlayerInDialogue()
+					Debug.Trace("AutoWalk: OnCombatClearWaitResult(): Conversation started during PrepareForWalking(). Cancelling start.", 1)
+					AWR_JitterMonitor.CleanupAfterWalking()
+					ReleasePlayer()
+					CleanupCustomEventSubscriptions()
+					Debug.Notification("AutoWalk: Walking cancelled: someone is talking to you.")
+					return
+				endif
 				BeginNewWalkGeneration()
 				GoToState("STARTING")
 			endIf
@@ -502,10 +542,49 @@ function ReleasePlayer()
 	
 	Game.SetPlayerAIDriven(false)
 	PlayerRef.EvaluatePackage()
-	PlayerRef.PlayIdle(IdleStop)
+	; 대화 중에 IdleStop을 재생하면 대화 애니메이션/카메라가 끊길 수 있으므로 건너뛴다.
+	if !IsPlayerInDialogue()
+		PlayerRef.PlayIdle(IdleStop)
+	endif
 endFunction
 
+;-- NPC 대화 처리 ----------------------------------
+; 걷는 도중 NPC가 말을 걸어(Force Greet 등) 대화 메뉴가 열리면 걷기를 정지한다. 재개는 단축키로 수동.
+; 지나가며 하는 인사말(Hello)처럼 DialogueMenu가 열리지 않는 대사는 대상이 아니다.
+; 메뉴 이벤트 등록은 OnCombatClearWaitResult()에서 걷기를 시작할 때 하고 CleanupCustomEventSubscriptions()에서 해제한다.
+bool function IsPlayerInDialogue()
+	return UI.IsMenuOpen(DIALOGUE_MENU)
+endFunction
+
+; 대화 때문에 정지를 시작했으면 true. 정지 사유는 MessageBox 대신 Notification으로 알린다
+; (대화 도중 MessageBox가 뜨면 대화 진행을 가린다).
+bool function TryStopForDialogue()
+	if !IsPlayerInDialogue()
+		return false
+	endif
+	if !bWalking || GetState() == "STOPPING" || GetState() == "STOPPED"
+		return false
+	endif
+	Debug.Trace("AutoWalk: TryStopForDialogue(): Conversation started while walking. state=" + GetState() + ", gen=" + WalkGeneration, 1)
+	StopReason = "Walking stopped: someone is talking to you."
+	bStopNotification = false
+	GoToState("STOPPING")
+	return true
+endFunction
+
+Event OnMenuOpenCloseEvent(string asMenuName, bool abOpening)
+	if asMenuName == DIALOGUE_MENU && abOpening
+		bDialogueDuringStart = true
+		TryStopForDialogue()
+	endif
+EndEvent
+
 function CheckCombatStateAndStop(bool hint)
+	; NPC 대화로 Scene이 끝난 경우(메뉴 이벤트보다 SceneStopped가 먼저 도착할 수 있음)
+	; 전투로 오인해 DANGER 메시지를 띄우지 않고 대화 정지로 처리한다.
+	if TryStopForDialogue()
+		return
+	endif
 	; No Aggro(Captive) 모드에서는 faction 설정으로 공격이 차단되므로
 	; 전투 감지로 인한 중단을 건너뛴다. (초기 버전의 락업 방지 테스트를 위함)
 	if bCaptive
@@ -890,6 +969,7 @@ endState
 function CleanupCustomEventSubscriptions()
 	UnregisterForCustomEvent(Self, "SceneStopped")
 	UnregisterForCustomEvent(AWR_JitterMonitor, "MonitoringStopped")
+	UnregisterForMenuOpenCloseEvent(DIALOGUE_MENU)
 ; NOTE: MarkerDBScript의 UpdateCustomDestination 등록은 해제하지 않는다.
 ; 커스텀 목적지 Z는 비동기 보정(CalibrateCustomDestinationMarker)이 끝난 뒤에 정확한 지상 Z로 갱신된다.
 ; 여기서 해제하면 마커 Z가 최신값으로 반영되지 않아 목적지가 지표면에 묻힌 채 남는다.
