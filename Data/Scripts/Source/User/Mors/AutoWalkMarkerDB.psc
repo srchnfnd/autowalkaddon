@@ -96,6 +96,10 @@ Message Property MessageRebuildDB Auto
 
 ; Hidden properties for saving user map marker names. Each property corresponds to MCM's UI element tyed as "textinput".
 ; User can see their placed markers in the MCM and edit their names.
+; MCM "Show/Hide User Marker" 스위치가 표시하는 값. 실제 상태는 gDisplayUserMarkers이고 이 프로퍼티는 그 사본이다.
+; (예전에는 스위치에 값 저장 위치가 없어 MCM을 열 때마다 OFF로 표시됐다.)
+; 이름을 바꾸면 MCM config.json의 바인딩이 끊어진다.
+bool Property bDisplayUserMarkers = false Auto Hidden
 String Property markerSlot0 Auto Hidden
 String Property markerSlot1 Auto Hidden
 String Property markerSlot2 Auto Hidden
@@ -153,6 +157,12 @@ int foundMapMarkerObjects = 0
 float buildProgress = 0.0
 float lastNotificationTime = 0.0
 bool isCalibrating = false
+; 보정(CalibrateCustomDestinationMarker)이 진행 중일 때 마커가 바뀐 채로 새 요청이 들어왔음을 표시한다.
+; 진행 중인 보정이 끝나면 새 마커 기준으로 한 번 더 보정한다.
+bool bCalibrationRerunRequested = false
+; DB를 다시 지은 직후에는 스캔이 사용하지 않는 사용자 마커까지 그리드에 넣었을 수 있으므로,
+; 다음 RefreshUserMapMarkerUsedList에서 미사용 마커도 그리드에서 확인/제거한다(평소에는 생략).
+bool bUserMarkerDeepRefreshPending = false
 bool isFilterMapMarkersScheduled = false
 bool isCompleteBuildingScheduled = false
 
@@ -199,11 +209,20 @@ Event Actor.OnPlayerLoadGame(Actor sender)
   SUP_F4SE.RegisterForSUPEvent("OnPlayerMapMarkerStateChange", self as Form, "Mors:AutoWalkMarkerDB", "OnPlayerMapMarkerStateChange", true, false)
   SUP_F4SE.RegisterForSUPEvent("OnCellChange", self as Form, "Mors:AutoWalkMarkerDB", "OnCellChange", true, false)
   isCalibrating = false
+  bCalibrationRerunRequested = false
+  bDisplayUserMarkers = gDisplayUserMarkers ; MCM 스위치 표시를 실제 상태에 맞춘다(이 프로퍼티가 없던 세이브 포함)
 
-  ; 지도 라벨이 ESP 기본 이름으로 굳기 전에, 이름만 먼저 빠르게 다시 적용한다.
+  ; 사용자 마커 JSON은 월드스페이스당 한 번만 읽어서 이름 적용과 리스트 복원에 함께 쓴다.
+  UserMarkerJsonEntry[] entriesCommonwealth = LoadUserMapMarkerEntries(WorldSpaceCommonwealth)
+  UserMarkerJsonEntry[] entriesFarHarbor = LoadUserMapMarkerEntries(WorldSpaceFarHarbor)
+  UserMarkerJsonEntry[] entriesNukaWorld = LoadUserMapMarkerEntries(WorldSpaceNukaWorld)
+
+  ;  (Pip-Boy 지도 라벨 문제 해결 시도의 일환으로) 이름만 먼저 빠르게 다시 적용한다.
   ; (아래 databaseState가 BUILDING이면 RefreshUserMapMarkerUsedList를 건너뛰므로,
   ;  이름 적용은 이 빠른 경로에서 항상 수행한다.)
-  ApplyAllUserMapMarkerNames()
+  ApplyUserMapMarkerNamesWithEntries(WorldSpaceCommonwealth, entriesCommonwealth)
+  ApplyUserMapMarkerNamesWithEntries(WorldSpaceFarHarbor, entriesFarHarbor)
+  ApplyUserMapMarkerNamesWithEntries(WorldSpaceNukaWorld, entriesNukaWorld)
 
   if databaseState == AWR_DB_STATE_BUILDING()
     lastNotificationTime = 0.0
@@ -229,7 +248,13 @@ Event Actor.OnPlayerLoadGame(Actor sender)
   ; this is needed because FormList does not persist its contents across save/load.
   ; 모든 지원 월드스페이스를 복원한다(현재 월드스페이스가 Diamond City/실내여도 마커 이름이 유지되도록).
   ; MCM 슬롯(markerSlot*)은 프로퍼티라 세이브에 저장되고 OnMCMOpen에서 갱신되므로 여기서는 호출하지 않는다(JSON I/O 절감).
-  RefreshUserMapMarkerUsedList()
+  bool deep = bUserMarkerDeepRefreshPending
+  RefreshUserMapMarkerUsedListWithEntries(WorldSpaceCommonwealth, entriesCommonwealth, deep)
+  RefreshUserMapMarkerUsedListWithEntries(WorldSpaceFarHarbor, entriesFarHarbor, deep)
+  RefreshUserMapMarkerUsedListWithEntries(WorldSpaceNukaWorld, entriesNukaWorld, deep)
+  if deep
+    bUserMarkerDeepRefreshPending = false
+  endif
 EndEvent
 
 Event OnInit()
@@ -238,7 +263,7 @@ Event OnInit()
 EndEvent
 
 Function OnPlayerMapMarkerStateChange(bool wasAdded, WorldSpace currentWorldSpace, float posX, float posY, float posZ)
-  Debug.Trace("AutoWalk: OnPlayerMapMarkerStateChange: added=" + wasAdded + ", (" + posX + ", " + posY + "," + posZ + ")", 1)
+  Debug.Trace("AutoWalk: OnPlayerMapMarkerStateChange: added=" + wasAdded + ", (" + posX + ", " + posY + "," + posZ + "), markerWS=" + WorldSpaceToString(currentWorldSpace) + ", playerWS=" + WorldSpaceToString(Game.GetPlayer().GetWorldSpace()), 1)
   Debug.Trace("AutoWalk: OnPlayerMapMarkerStateChange: Clearing currentDestinationMarkerInfo...", 1)
   currentDestinationMarkerInfo = None
 EndFunction
@@ -533,6 +558,7 @@ Function CompleteBuilding()
   endwhile
   DebugList.Revert()
 
+  bUserMarkerDeepRefreshPending = true
   databaseState = AWR_DB_STATE_READY()
 EndFunction
 
@@ -567,7 +593,12 @@ ObjectReference Function GetCustomDestinationMarkerAsync()
     return None
   endif
 
-  WorldSpace ws = GetPlayerWorldSpace()
+  ; 지원 여부는 플레이어가 서 있는 월드스페이스가 아니라 마커가 찍힌 월드스페이스로 따진다.
+  ; Diamond City/Goodneighbor 안에서도 Pip-Boy 지도는 Commonwealth 지도라 마커는 Commonwealth에 찍힌다.
+  ; (로그 확인: Diamond City 안에서 markerWS=Commonwealth, playerWS=DiamondCity)
+  ; 예전에는 플레이어 기준이라 그런 곳에서는 커스텀 마커로 출발할 수 없었다. 메뉴 목적지는 원래 출발이 됐다.
+  WorldSpace ws = GetCustomMarkerWorldSpace()
+  Debug.Trace("AutoWalk: GetCustomDestinationMarkerAsync: markerWS=" + WorldSpaceToString(markerInfo.MarkerWorldSpace) + ", playerWS=" + WorldSpaceToString(Game.GetPlayer().GetWorldSpace()) + ", using=" + WorldSpaceToString(ws), 1)
 
   if ws == WorldSpaceCommonwealth
     staticMarker = PlayerMapMarkerCommonwealth
@@ -590,7 +621,13 @@ ObjectReference Function GetCustomDestinationMarkerAsync()
       staticMarker.SetPosition(currentDestinationMarkerInfo.playerMarkerX, currentDestinationMarkerInfo.playerMarkerY, currentDestinationMarkerInfo.playerMarkerZ)
       return staticMarker
     else
-      return None
+      ; 진행 중인 보정은 이전 마커에 대한 것이거나(도중에 마커가 바뀜) 아직 결과를 내지 못했다.
+      ; 예전에는 여기서 None을 돌려줘서 AutoWalk가 이전 목적지로 출발했다.
+      ; 현재 마커 좌표로 목적지를 잡아 두고, 진행 중인 보정이 끝나면 새 마커로 다시 보정하게 한다.
+      Debug.Trace("AutoWalk: Calibration rerun requested for marker (" + markerInfo.x as Int + ", " + markerInfo.y as Int + ")", 1)
+      bCalibrationRerunRequested = true
+      staticMarker.SetPosition(markerInfo.X, markerInfo.Y, PlayerRef.Z)
+      return staticMarker
     endif
   endif
 
@@ -632,12 +669,23 @@ ObjectReference Function GetCustomDestinationMarkerAsync()
 EndFunction
 
 ; Calibrates the custom destination marker by finding the nearest static marker.
+; 보정 도중 마커가 바뀐 채로 새 요청이 들어오면(bCalibrationRerunRequested) 새 마커로 다시 보정한다.
 Function CalibrateCustomDestinationMarker()
+  CalibrateCustomDestinationMarkerOnce()
+  while bCalibrationRerunRequested
+    bCalibrationRerunRequested = false
+    Debug.Trace("AutoWalk: CalibrateCustomDestinationMarker: marker changed during calibration, calibrating again.", 1)
+    CalibrateCustomDestinationMarkerOnce()
+  endwhile
+  isCalibrating = false
+EndFunction
+
+; 보정 1회. isCalibrating은 호출자(CalibrateCustomDestinationMarker)가 내린다.
+Function CalibrateCustomDestinationMarkerOnce()
   if currentDestinationMarkerInfo && currentDestinationMarkerInfo.nearestStaticMarker
     if !SendUpdateCustomDestination()
       SendUpdateCustomDestination(true)
     endif
-    isCalibrating = false
     return
   endif
 
@@ -648,11 +696,10 @@ Function CalibrateCustomDestinationMarker()
   SUP_F4SE:SUPReferenceInfo markerInfo = SUP_F4SE.GetPlayerMapMarkerInfo()
   if !markerInfo || !markerInfo.exists
     Debug.Trace("AutoWalk: ERROR: Custom Marker disappeared; cannot process.", 1)
-    isCalibrating = false
     return
   endif
 
-  WorldSpace targetWS = GetPlayerWorldSpace()
+  WorldSpace targetWS = GetCustomMarkerWorldSpace() ; 플레이어가 아니라 마커가 찍힌 월드스페이스 기준
   ; TODO: DiamondCity, GoodNeighbor, SanctuaryHillsWorld
   if targetWS == WorldSpaceCommonwealth
     grid = GridCommonwealth
@@ -671,7 +718,6 @@ Function CalibrateCustomDestinationMarker()
   if grid == None
     Debug.Notification("AutoWalk: Please move to the Commonwealth, Far Harbor, or Nuka World worldspace and try again.")
     Debug.Trace("AutoWalk: WorldSpace " + WorldSpaceToString(targetWS) + " is not supported yet.", 1)
-    isCalibrating = false
     return
   endif
 
@@ -681,17 +727,52 @@ Function CalibrateCustomDestinationMarker()
   ObjectReference nearestMarker = None
   float nearestMarkerDistance = 0.0
 
+  ; 검색 시간을 줄이기 위한 처리 (2026-12-06, 로그 58건 기준 검색에 4~16초, 중앙값 9초가 걸렸고 그동안 캐릭터가 서서 기다렸다):
+  ; - ObjectReference/FormList 호출은 하나하나가 프레임에 묶여 느리므로 마커당 호출 수를 줄인다.
+  ;   거리는 네이티브(SUP) 대신 Papyrus 안에서 제곱 거리로 비교한다.
+  ; - 마커가 든 셀(searchIndexes[0])을 먼저 본 뒤, 이웃 셀은 셀 경계까지의 거리가 이미 찾은 최단 거리보다
+  ;   멀면 통째로 건너뛴다. 그 셀 안의 어떤 마커도 더 가까울 수 없기 때문이다.
+  float px = markerInfo.x
+  float py = markerInfo.y
+  float nearestDistSq = 0.0
+  int scannedCells = 0
+  int skippedCells = 0
+  int scannedMarkers = 0
   int notified = 0
   if grid != None
-    Int[] searchIndexes = GetSearchCellIndexes(grid, markerInfo.x, markerInfo.y)
+    Int[] searchIndexes = GetSearchCellIndexes(grid, px, py)
     Debug.Trace("AutoWalk: Search indexes for custom marker (" + markerInfo.x + ", " + markerInfo.y + ") in worldspace " + targetWS + ": " + searchIndexes, 1)
     while i < searchIndexes.Length
       int cellIdx = searchIndexes[i]
+      ; 격자 가장자리에서는 같은 셀 번호가 여러 번 나올 수 있다. 이미 본 셀은 다시 보지 않는다.
+      if cellIdx >= 0 && searchIndexes.Find(cellIdx) < i
+        cellIdx = -1
+      endif
+      if cellIdx >= 0 && nearestMarker != None
+        ; 셀 경계는 격자에서 직접 계산한다. (GridCell의 x1/x2/y1/y2는 채워지지 않는 필드라 쓸 수 없다.)
+        ; 셀 번호 = 열 + 행 * numCols (GetContainingCellIndex와 같은 규칙)
+        int cellCol = cellIdx % grid.numCols
+        int cellRow = cellIdx / grid.numCols
+        float cxa = grid.worldXStart + cellCol * grid.cellWidth
+        float cya = grid.worldYStart + cellRow * grid.cellHeight
+        float cx1 = Math.Min(cxa, cxa + grid.cellWidth)
+        float cx2 = Math.Max(cxa, cxa + grid.cellWidth)
+        float cy1 = Math.Min(cya, cya + grid.cellHeight)
+        float cy2 = Math.Max(cya, cya + grid.cellHeight)
+        float gapX = Math.Max(Math.Max(cx1 - px, px - cx2), 0.0)
+        float gapY = Math.Max(Math.Max(cy1 - py, py - cy2), 0.0)
+        if gapX * gapX + gapY * gapY >= nearestDistSq
+          skippedCells += 1
+          cellIdx = -1
+        endif
+      endif
       if cellIdx >= 0
+        scannedCells += 1
+        FormList cellMarkers = cells[cellIdx].markers
+        int cellSize = cellMarkers.GetSize()
         int j = 0
-        while j < cells[cellIdx].markers.GetSize()
-          ObjectReference marker = cells[cellIdx].markers.GetAt(j) as ObjectReference
-          float dist = SUP_F4SE.GetDistanceBetweenPoints(marker.X, markerInfo.x, marker.Y, markerInfo.y, 0, 0)
+        while j < cellSize
+          ObjectReference marker = cellMarkers.GetAt(j) as ObjectReference
           ; TODO: Prioritize user markers
           if marker == None
             if notified < 3
@@ -700,39 +781,46 @@ Function CalibrateCustomDestinationMarker()
               Debug.Notification("AutoWalk: WARNING: A map marker is missing. This may be due to a mod being uninstalled. Please rebuild the marker database if you encounter issues.")
             endif
           else
-            if nearestMarker == None
+            scannedMarkers += 1
+            float mdx = marker.GetPositionX() - px
+            float mdy = marker.GetPositionY() - py
+            float distSq = mdx * mdx + mdy * mdy
+            if nearestMarker == None || distSq < nearestDistSq
               nearestMarker = marker
-              nearestCellIndex = cellIdx
-              nearestMarkerDistance = dist
-            elseif dist < nearestMarkerDistance
-              nearestMarker = marker
-              nearestMarkerDistance = dist
+              nearestDistSq = distSq
               nearestCellIndex = cellIdx
             endif
-          endif          
+          endif
           j += 1
         endwhile
       endif
       i += 1
     endwhile
   endif
+  float gridSearchTime = Utility.GetCurrentRealTime() - startTime
 
-  if extraList != None && extraList.GetSize() > 0
-    i = 0
-    while i < extraList.GetSize()
-      ObjectReference marker = extraList.GetAt(i) as ObjectReference
-      if marker && marker.GetWorldSpace() == targetWS
-        float dist = SUP_F4SE.GetDistanceBetweenPoints(marker.X, markerInfo.x, marker.Y, markerInfo.y, 0, 0)
-        if nearestMarker == None || dist < nearestMarkerDistance
-          nearestMarker = marker
-          nearestMarkerDistance = dist
-          nearestCellIndex = -1 ; Extra markers are not in grid cells
-        endif
-      endif
-      i += 1
-    endwhile
+  int extraSize = 0
+  if extraList != None
+    extraSize = extraList.GetSize()
   endif
+  i = 0
+  while i < extraSize
+    ObjectReference marker = extraList.GetAt(i) as ObjectReference
+    if marker && marker.GetWorldSpace() == targetWS
+      float mdx = marker.GetPositionX() - px
+      float mdy = marker.GetPositionY() - py
+      float distSq = mdx * mdx + mdy * mdy
+      if nearestMarker == None || distSq < nearestDistSq
+        nearestMarker = marker
+        nearestDistSq = distSq
+        nearestCellIndex = -1 ; Extra markers are not in grid cells
+      endif
+    endif
+    i += 1
+  endwhile
+  nearestMarkerDistance = Math.sqrt(nearestDistSq)
 
+  Debug.Trace("AutoWalk: Search detail: grid=" + gridSearchTime + "s (cells scanned=" + scannedCells + ", skipped=" + skippedCells + ", markers=" + scannedMarkers + "), extra markers=" + extraSize, 1)
   Debug.Trace("AutoWalk: Search took " + (Utility.GetCurrentRealTime() - startTime) + " seconds.", 1)
   if nearestMarker
     Debug.Trace("AutoWalk: Found nearest marker [" + GardenOfEden.IntToHex(nearestMarker.GetFormId(), true) + "][" + GardenOfEden2.GetFormTypeAsString(nearestMarker as Form) + "] dist=" + nearestMarkerDistance + " found index=" + nearestCellIndex, 1)
@@ -770,28 +858,35 @@ Function CalibrateCustomDestinationMarker()
   else
     Debug.Trace("AutoWalk: ERROR: No grid cell or extra marker found for (" + markerInfo.x + ", " + markerInfo.y + ")", 1)
   endif
-
-  isCalibrating = false
 EndFunction
 
 ; Sends the custom event to update the custom destination marker.
 ; skipProbe=true: 호출자가 이미 지면 Z를 측정해 반영했으므로 GetGroundZ를 다시 부르지 않는다.
 ;                 (ReRequestGroundZ → 여기 → GetGroundZ로 RayCast가 두 번 실행되던 중복 제거)
 bool Function SendUpdateCustomDestination(bool fallbackDraft = false, bool skipProbe = false)
-  if currentDestinationMarkerInfo
+  ; 지면 측정(GetGroundZ)은 수 초 걸리고 그동안 다른 이벤트가 끼어들 수 있으므로,
+  ; 시작 시점의 목적지 정보를 잡아 두고 끝난 뒤에도 같은 목적지인지 확인한다.
+  CustomDestinationMarkerInfo info = currentDestinationMarkerInfo
+  if info
     if skipProbe
-      Debug.Trace("AutoWalk: SendUpdateCustomDestination: probe skipped (caller already measured), Z=" + currentDestinationMarkerInfo.playerMarkerZ, 1)
-    elseif currentDestinationMarkerInfo.playerMarkerZProbed == false
+      Debug.Trace("AutoWalk: SendUpdateCustomDestination: probe skipped (caller already measured), Z=" + info.playerMarkerZ, 1)
+    elseif info.playerMarkerZProbed == false
       Debug.Trace("AutoWalk: Determining ground height for custom destination marker...", 1)
-      float groundZ = GetGroundZ(currentDestinationMarkerInfo.playerMarkerX, currentDestinationMarkerInfo.playerMarkerY, currentDestinationMarkerInfo.playerMarkerZ)
+      float groundZ = GetGroundZ(info.playerMarkerX, info.playerMarkerY, info.playerMarkerZ)
+      if info != currentDestinationMarkerInfo
+        ; 측정 중에 유저가 마커를 새로 찍었다(OnPlayerMapMarkerStateChange가 정보를 비움).
+        ; 이전 마커의 결과를 보내면 목적지와 Pip-Boy 마커가 이전 위치로 되돌아가므로 버린다.
+        Debug.Trace("AutoWalk: SendUpdateCustomDestination: destination changed during probe, discarding.", 1)
+        return true
+      endif
       if IsValidZ(groundZ)
-        currentDestinationMarkerInfo.playerMarkerZ = groundZ
+        info.playerMarkerZ = groundZ
       endif
     else
-      Debug.Trace("AutoWalk: Ground height for custom destination marker already probed: Z=" + currentDestinationMarkerInfo.playerMarkerZ, 1)
+      Debug.Trace("AutoWalk: Ground height for custom destination marker already probed: Z=" + info.playerMarkerZ, 1)
     endif
     Var[] args = new Var[1]
-    args[0] = currentDestinationMarkerInfo
+    args[0] = info
     SendCustomEvent("UpdateCustomDestination", args)
     return true
   endif
@@ -1092,40 +1187,36 @@ UserMarkerJsonEntry[] Function LoadUserMapMarkerEntries(WorldSpace ws)
 EndFunction
 
 ; 메모리에 올린 JSON 엔트리에서 지정한 폼ID의 이름/좌표를 찾는다.
+; 예전에는 마커마다 엔트리 전체를 스크립트 루프로 훑었다(마커 62개 x 엔트리 40개 x 로드당 2회).
+; Papyrus 루프는 프레임 예산에 묶여 매우 느려서 마커 하나에 약 0.1초, 로드 후 복원 전체에 20초 가까이 걸렸다.
+; 네이티브 검색(FindStruct)으로 키를 바로 찾는다.
 UserMapMarker Function FindUserMapMarker(UserMarkerJsonEntry[] entries, string formIdStr)
   if !entries
     return None
   endif
   string prefix = GardenOfEden.ToLowerStr(formIdStr)
-  string nameKey = prefix + "_name"
-  string xKey = prefix + "_x"
-  string yKey = prefix + "_y"
-  string zKey = prefix + "_z"
-  string markerName = ""
-  bool hasName = false
+  int nameIdx = entries.FindStruct("jsonKey", prefix + "_name")
+  if nameIdx < 0
+    return None
+  endif
+  string markerName = entries[nameIdx].sValue
+  if markerName == ""
+    return None
+  endif
   float xVal = 0.0
   float yVal = 0.0
   float zVal = 0.0
-  int i = 0
-  while i < entries.Length
-    UserMarkerJsonEntry entry = entries[i]
-    if entry
-      string entryKey = entry.jsonKey
-      if entryKey == nameKey
-        markerName = entry.sValue
-        hasName = true
-      elseif entryKey == xKey
-        xVal = entry.fValue
-      elseif entryKey == yKey
-        yVal = entry.fValue
-      elseif entryKey == zKey
-        zVal = entry.fValue
-      endif
-    endif
-    i += 1
-  endwhile
-  if !hasName || markerName == ""
-    return None
+  int idx = entries.FindStruct("jsonKey", prefix + "_x")
+  if idx >= 0
+    xVal = entries[idx].fValue
+  endif
+  idx = entries.FindStruct("jsonKey", prefix + "_y")
+  if idx >= 0
+    yVal = entries[idx].fValue
+  endif
+  idx = entries.FindStruct("jsonKey", prefix + "_z")
+  if idx >= 0
+    zVal = entries[idx].fValue
   endif
   if xVal == 0.0 && yVal == 0.0 && zVal == 0.0
     return None
@@ -1263,7 +1354,7 @@ EndFunction
 ;      Disable+Enable / AddToMap(true) / Reset()
 ;  - 따라서 메인메뉴 경유 로드에서는 ESP 기본 이름(UserMarker N)이 지도에 남는다.
 ;    인게임 로드(ESC - LOAD)는 플러그인 데이터를 다시 읽지 않아 우리가 적용한 런타임 이름이 살아 있는
-;    상태로 월드가 만들어지므로 커스텀 이름이 지도에 표시된다(원저자 주석의 "2번 로드" 현상과 일치).
+;    상태로 월드가 만들어지므로 커스텀 이름이 지도에 표시된다.
 ;  - MapMarkerSetName / SetDisplayName 값은 세이브에 저장되지 않는다(로드 후 ESP 기본값으로 돌아감).
 ; 그래서 이름은 "런타임 참조 이름"으로만 적용하고, 이 이름을 사용하는 모드 자체 UI(대상 선택 목록 등)에서는
 ; 항상 커스텀 이름이 보이도록 한다.
@@ -1276,6 +1367,17 @@ Function ApplyUserMapMarkerName(ObjectReference marker, string name)
   ; (Pip-Boy 지도 라벨에는 영향이 없다.)
   GardenOfEden2.SetDisplayName(marker, name)
   Debug.Trace("AutoWalk: ApplyUserMapMarkerName: [" + MarkerFormIdHexStr(marker.GetFormId()) + "] request='" + name + "' setOk=" + setNameOk + " readback='" + SUP_F4SE.MapMarkerGetName(marker) + "'", 1)
+EndFunction
+
+; 이름이 이미 같으면 아무것도 하지 않는다(리스트 복원처럼 대부분 변화가 없는 일괄 처리용).
+Function ApplyUserMapMarkerNameIfChanged(ObjectReference marker, string name)
+  if !marker
+    return
+  endif
+  if SUP_F4SE.MapMarkerGetName(marker) == name
+    return
+  endif
+  ApplyUserMapMarkerName(marker, name)
 EndFunction
 
 ; 사용자 마커에 설정한 커스텀 DisplayName을 제거한다(참조 기본 이름으로 되돌림).
@@ -1303,21 +1405,28 @@ EndFunction
 
 ; 지정한 월드스페이스의 사용자 마커 이름만 JSON에서 읽어 적용한다(좌표/리스트는 건드리지 않는다).
 Function ApplyUserMapMarkerNamesForWorld(WorldSpace ws)
+  ApplyUserMapMarkerNamesWithEntries(ws, LoadUserMapMarkerEntries(ws))
+EndFunction
+
+; 이미 읽어 둔 JSON 엔트리로 이름을 적용한다.
+Function ApplyUserMapMarkerNamesWithEntries(WorldSpace ws, UserMarkerJsonEntry[] entries)
   FormList[] lists = GetUserMapMarkerLists(ws)
   FormList spareList = lists[0]
   if !spareList
     return
   endif
-  UserMarkerJsonEntry[] entries = LoadUserMapMarkerEntries(ws)
   if !AreUserMarkerEntriesUsable(entries)
     return
   endif
+  int count = spareList.GetSize()
   int i = 0
-  while i < spareList.GetSize()
+  while i < count
     ObjectReference marker = spareList.GetAt(i) as ObjectReference
-    UserMapMarker umk = FindUserMapMarker(entries, MarkerFormIdHexStr(marker.GetFormId()))
-    if umk
-      ApplyUserMapMarkerName(marker, umk.name)
+    if marker
+      UserMapMarker umk = FindUserMapMarker(entries, MarkerFormIdHexStr(marker.GetFormId()))
+      if umk
+        ApplyUserMapMarkerName(marker, umk.name)
+      endif
     endif
     i += 1
   endwhile
@@ -1328,13 +1437,32 @@ EndFunction
 ; 예전에는 플레이어의 "현재" 월드스페이스만 복원했기 때문에 Diamond City/GoodNeighbor/실내에서
 ; 로드하면 복원이 통째로 스킵되어 ESP 기본 이름이 지도에 남았다. 로드 시에는 항상 전부 복원한다.
 Function RefreshUserMapMarkerUsedList()
-  RefreshUserMapMarkerUsedListForWorld(WorldSpaceCommonwealth)
-  RefreshUserMapMarkerUsedListForWorld(WorldSpaceFarHarbor)
-  RefreshUserMapMarkerUsedListForWorld(WorldSpaceNukaWorld)
+  bool deep = bUserMarkerDeepRefreshPending
+  RefreshUserMapMarkerUsedListWithEntries(WorldSpaceCommonwealth, LoadUserMapMarkerEntries(WorldSpaceCommonwealth), deep)
+  RefreshUserMapMarkerUsedListWithEntries(WorldSpaceFarHarbor, LoadUserMapMarkerEntries(WorldSpaceFarHarbor), deep)
+  RefreshUserMapMarkerUsedListWithEntries(WorldSpaceNukaWorld, LoadUserMapMarkerEntries(WorldSpaceNukaWorld), deep)
+  if deep
+    bUserMarkerDeepRefreshPending = false
+  endif
 EndFunction
 
 ; 지정한 월드스페이스의 사용자 마커를 JSON에서 복원한다.
 Function RefreshUserMapMarkerUsedListForWorld(WorldSpace ws)
+  RefreshUserMapMarkerUsedListWithEntries(ws, LoadUserMapMarkerEntries(ws), bUserMarkerDeepRefreshPending)
+EndFunction
+
+; 이미 읽어 둔 JSON 엔트리로 사용자 마커(usedList / 좌표 / 이름 / 그리드 DB / 표시 상태)를 복원한다.
+;
+; 예전에는 호출될 때마다 usedList를 통째로 비우고(그리드에서 제거 + Disable) 전부 다시 넣었다.
+; SetPosition/Disable/Enable은 프레임을 기다리는 호출이라 변화가 없어도 매번 10초 가까이 걸렸고,
+; 그동안 로드 직후의 단축키 처리(목적지 보정 등)가 MarkerDB 락을 번갈아 기다리느라 수 초씩 늦어졌다.
+; 이제 JSON과 현재 상태를 비교해서 달라진 것만 고친다(변화가 없으면 조회만 하고 끝난다).
+;
+; deep: 미사용 마커(JSON에 없고 usedList에도 없음)까지 그리드 DB에서 확인/제거한다.
+;       DB를 다시 지은 직후에만 필요하다(bUserMarkerDeepRefreshPending).
+; NOTE: usedList 순서는 예전(spareList 순서)과 달리 추가된 순서로 유지된다.
+;       MCM 슬롯은 RefreshUserMapMarkersForMCM이 usedList 순서대로 다시 채우므로 서로 어긋나지 않는다.
+Function RefreshUserMapMarkerUsedListWithEntries(WorldSpace ws, UserMarkerJsonEntry[] entries, bool deep = false)
   Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld(" + WorldSpaceToString(ws) + ") called...", 1)
   FormList[] lists = GetUserMapMarkerLists(ws)
   FormList spareList = lists[0]
@@ -1343,66 +1471,77 @@ Function RefreshUserMapMarkerUsedListForWorld(WorldSpace ws)
     Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: unsupported worldspace " + WorldSpaceToString(ws) + ", skipping.", 1)
     return
   endif
-  Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld(" + WorldSpaceToString(ws) + "): spareList size=" + spareList.GetSize() + ", usedList size=" + usedList.GetSize(), 1)
-  ; Clear the used list and rebuild it from the database
-  int i = 0
-  while i < usedList.GetSize()
-    Form f = usedList.GetAt(i)
-    if f
-      ObjectReference marker = f as ObjectReference
-      if marker
-          ; remove from cell database if present
-        GridCell cell_ = GetContainingGridCell(marker.x, marker.y, ws)
-        if cell_ && cell_.markers.HasForm(marker)
-          cell_.markers.RemoveAddedForm(marker)
-          Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: removed marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " from grid database", 1)
-        endif
-        marker.Disable()
-      endif
-    endif
-    i += 1
-  endwhile
+  int count = spareList.GetSize()
+  Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld(" + WorldSpaceToString(ws) + "): spareList size=" + count + ", usedList size=" + usedList.GetSize() + ", deep=" + deep, 1)
 
-  usedList.revert()
-
-  ; JSON 루트를 1회만 읽어 두고 마커마다 메모리에서 조회한다.
-  UserMarkerJsonEntry[] entries = LoadUserMapMarkerEntries(ws)
   bool entriesUsable = AreUserMarkerEntriesUsable(entries)
-
-  i = 0
-  while i < spareList.GetSize()
+  int changes = 0
+  int i = 0
+  while i < count
     ObjectReference marker = spareList.GetAt(i) as ObjectReference
-    UserMapMarker umk
-    if entriesUsable
-      umk = FindUserMapMarker(entries, MarkerFormIdHexStr(marker.GetFormId()))
-    else
-      umk = LoadUserMapMarkerInfoLegacy(marker)
-    endif
-    if umk
-      marker.SetPosition(umk.X, umk.Y, umk.Z)
-      ApplyUserMapMarkerName(marker, umk.name)
-      usedList.AddForm(marker)
-      ; check cell and add to database if needed
-      GridCell cell_ = GetContainingGridCell(marker.x, marker.y, ws)
-      if cell_ && !cell_.markers.HasForm(marker)
-        cell_.markers.AddForm(marker)
-        Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: added marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " to grid database", 1)
+    if marker
+      UserMapMarker umk
+      if entriesUsable
+        umk = FindUserMapMarker(entries, MarkerFormIdHexStr(marker.GetFormId()))
+      else
+        umk = LoadUserMapMarkerInfoLegacy(marker)
       endif
-      if gDisplayUserMarkers
-        marker.Enable()
+      bool wasUsed = usedList.HasForm(marker)
+      if umk
+        ; --- JSON에 있는 마커: 사용 중이어야 한다 ---
+        float curX = marker.x
+        float curY = marker.y
+        if Math.Abs(curX - umk.X) > 1.0 || Math.Abs(curY - umk.Y) > 1.0 || Math.Abs(marker.z - umk.Z) > 1.0
+          ; 위치가 다르다(다른 세이브에서 옮겼거나 처음 복원). 이전 위치의 그리드 셀에서 먼저 뺀다.
+          GridCell oldCell = GetContainingGridCell(curX, curY, ws)
+          if oldCell && oldCell.markers.HasForm(marker)
+            oldCell.markers.RemoveAddedForm(marker)
+          endif
+          marker.SetPosition(umk.X, umk.Y, umk.Z)
+          changes += 1
+          Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: moved marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " to (" + umk.X as Int + ", " + umk.Y as Int + ", " + umk.Z as Int + ")", 1)
+        endif
+        ApplyUserMapMarkerNameIfChanged(marker, umk.name)
+        if !wasUsed
+          usedList.AddForm(marker)
+          changes += 1
+          Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: added marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " with name " + umk.name + " to used list", 1)
+        endif
+        GridCell cell_ = GetContainingGridCell(umk.X, umk.Y, ws)
+        if cell_ && !cell_.markers.HasForm(marker)
+          cell_.markers.AddForm(marker)
+          changes += 1
+          Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: added marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " to grid database", 1)
+        endif
+        bool isDisabled = marker.IsDisabled()
+        if gDisplayUserMarkers && isDisabled
+          marker.Enable()
+        elseif !gDisplayUserMarkers && !isDisabled
+          marker.Disable()
+        endif
+      else
+        ; --- JSON에 없는 마커: 미사용이어야 한다 ---
+        if wasUsed || deep
+          GridCell cell_ = GetContainingGridCell(marker.x, marker.y, ws)
+          if cell_ && cell_.markers.HasForm(marker)
+            cell_.markers.RemoveAddedForm(marker)
+            changes += 1
+            Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: removed marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " from grid database", 1)
+          endif
+        endif
+        if wasUsed
+          usedList.RemoveAddedForm(marker)
+          changes += 1
+          Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: removed marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " from used list", 1)
+        endif
+        if !marker.IsDisabled()
+          marker.Disable()
+        endif
       endif
-      Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: added marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " with name " + umk.name + " to used list", 1)
-    else
-      ; remove from cell database if present
-      GridCell cell_ = GetContainingGridCell(marker.x, marker.y, ws)
-      if cell_ && cell_.markers.HasForm(marker)
-        cell_.markers.RemoveAddedForm(marker)
-        Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld: removed marker " + GardenOfEden.IntToHex(marker.GetFormId()) + " from database", 1)
-      endif
-      marker.Disable()
     endif
     i += 1
   endwhile
+  Debug.Trace("AutoWalk: RefreshUserMapMarkerUsedListForWorld(" + WorldSpaceToString(ws) + "): done. changes=" + changes + ", usedList size=" + usedList.GetSize(), 1)
 EndFunction
 
 ; Refreshes the user map marker list in the MCM.
@@ -1454,6 +1593,7 @@ EndFunction
 
 ; Called when the MCM menu is opened.
 Function OnMCMOpen()
+  bDisplayUserMarkers = gDisplayUserMarkers
   RefreshUserMapMarkerUsedList()
   RefreshUserMapMarkersForMCM()
 EndFunction
@@ -1509,6 +1649,7 @@ EndFunction
 function UserMarkerShowHide(bool show)
   Debug.Trace("AutoWalk: UserMarkerShowHide: show=" + show, 1)
   gDisplayUserMarkers = show
+  bDisplayUserMarkers = show
   FormList[] lists = GetUserMapMarkerLists(GetPlayerWorldSpace())
   FormList usedList = lists[1]
   if usedList
@@ -1862,6 +2003,17 @@ EndFunction
 ; Returns the current state of the marker database.
 int Function GetDBState()
   return databaseState
+EndFunction
+
+; Pip-Boy 커스텀 마커가 찍힌 월드스페이스. 마커가 없거나 월드스페이스를 알 수 없으면 플레이어의 월드스페이스.
+; (OnPlayerMapMarkerStateChange 이벤트가 넘겨주는 월드스페이스는 항상 None이라 쓸 수 없고,
+;  SUP_F4SE.GetPlayerMapMarkerInfo().MarkerWorldSpace는 제대로 나온다.)
+WorldSpace Function GetCustomMarkerWorldSpace()
+  SUP_F4SE:SUPReferenceInfo info = SUP_F4SE.GetPlayerMapMarkerInfo()
+  if info && info.exists && info.MarkerWorldSpace != None
+    return info.MarkerWorldSpace
+  endif
+  return GetPlayerWorldSpace()
 EndFunction
 
 ; Gets and caches the player's current worldspace.

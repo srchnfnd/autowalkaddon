@@ -49,8 +49,20 @@ ActorValue Property LeftMobilityCondition auto const
 bool bSpeedMultNormalizedBySpell = false
 float fSpeedMultNormalizeDamage = 0.0
 
+; 아래 두 변수는 더 이상 쓰지 않는다(세이브 호환을 위해 선언만 남김). const가 아니라서 세이브에 저장된 예전 값이
+; 소스의 초기값을 덮어썼고, 그 때문에 재시도 카운트가 매번 0으로 돌아가 "포기" 안전망이 작동하지 않았다.
+; (2026-12-06 로그 03:42:37~03:43:45: 약 15초 간격의 리셋 5회가 모두 TryCount=1)
+; 대신 iMaxJitterResetRetry / fResetRetryProgressDistance를 쓴다.
 int  MaxResetPathingTryCount = 3
 float MinResetPathingInterval = 20.0
+; 같은 자리에서 ResetPathing을 이 횟수만큼 해도 풀리지 않으면 다음 감지 때 걷기를 포기한다(NavigationFailure).
+int iMaxJitterResetRetry = 3 const
+; 마지막 지터 리셋 위치에서 이 거리(유닛) 넘게 벗어났으면 그 리셋은 성공한 것으로 보고 카운트를 0으로 되돌린다.
+; 시간 간격으로 따지면 제자리 정지 판정(약 14초)과 리셋 주기가 맞물려 카운트가 쌓이지 않거나,
+; 반대로 험한 길에서 서로 다른 곳의 지터가 합산될 수 있어 위치로 따진다. 달리기 속도는 초당 약 370.
+float fResetRetryProgressDistance = 500.0 const
+float fLastJitterResetX = 0.0
+float fLastJitterResetY = 0.0
 float  LastResetPathingTime = 0.0
 int  ResetPathingTryCount = 0
 
@@ -127,6 +139,36 @@ int iEarlyCheckMinSamples = 5 const
 float fEarlyLimpThreshold = 0.5 const ; 조기 판정용 AvgLimpCount 임계값 (정상 출발 시 0~0.08)
 
 float fMonitorInterval = 0.4 const
+; 샘플 간격이 이 값을 넘으면 타이머가 밀린 것(메뉴/지도로 게임이 멈춤, 로딩 등)으로 보고 그 샘플을 버린다.
+; 예전 기준은 fMonitorInterval * 3 = 1.2초였다. 그런데 실제 샘플 간격은 타이머 0.4초에 틱마다의 네이티브 호출
+; 시간이 더해져 0.8초 안팎이고, 세션에 따라 1.0초까지 늘어난다. 그러면 정상 샘플도 1.2~1.4초로 잡혀
+; 3~4개 중 하나가 버려지고(2026-12-06 16시대 로그: 평균 1.01초, 654개 중 150개 폐기), 12개 창이 차는 데
+; 12~14초가 걸려 감지가 늦어졌다. 판정은 모두 초당 비율로 하므로 샘플이 조금 길어도 문제없다.
+float fMaxSampleDeltaTime = 2.5 const
+; 한 샘플의 같은 발 연속(Limp burst)은 횟수와 함께 초당 횟수도 본다. 샘플이 길면 횟수가 저절로 늘기 때문이다.
+float fLimpBurstRatePerSec = 3.0 const
+; 미끄러짐 조기 판정: 걷는 동작 없이 미끄러지듯 이동하는 상태. 이동은 하는데 발자국 이벤트가 전혀 없다.
+; (2026-12-06 로그 03:27:44, 04:46:23: 출발 직후 anim=58.6 고정, 발자국 0, 초당 약 60으로 12~17초 이동)
+; 이동평균 창(12샘플)이 찰 때까지 기다리면 10~17초가 걸리므로, 이동 중 발자국 0인 샘플이 이 횟수만큼
+; 연속되면 바로 판정한다. 정상 걷기는 가장 느린 속도에서도 샘플당 발자국이 1개 이상 나온다.
+int iSlideSampleLimit = 5 const
+float fSlideMinSpeed = 30.0 const ; 초당 이동 거리가 이 값을 넘어야 "이동 중"으로 본다 (가장 느린 걷기 약 62)
+int iSlideSampleCount = 0
+; [실험 2026-12-06] 1인칭 강제 전환 뒤 3인칭 복귀 시점. 예전에는 고정 시간(출발 2초, 지터 복구 3초) 뒤에 복귀했다.
+; 가구가 모인 곳의 로그(06:19:55, 06:22:59)에서, 아직 몸을 돌리며 방향을 잡는 중(샘플당 20 이동)에 3인칭으로
+; 돌아가면 직후에 다시 멈춰 서서 14초를 더 기다렸다. 복귀 시점에 이미 달리고 있던 경우(06:20:14, 06:23:29)는
+; 그대로 달렸다. 그래서 기대 속도의 fRestore3rdSpeedRatio 이상으로 움직이는 샘플이 iRestore3rdGoodSamples개
+; 연속 나온 뒤에 복귀하고, 그렇지 않아도 움직인 시간이 fRestore3rdMaxWait초를 넘으면 복귀한다.
+bool bRestore3rdPending = false
+int iRestore3rdGoodCount = 0
+int iRestore3rdGoodSamples = 2 const
+float fRestore3rdSpeedRatio = 0.5 const
+float fRestore3rdMaxWait = 8.0 const
+; fRestore3rdMaxWait는 "서 있지 않은 시간"만 센다. 출발 직후에는 목적지 계산과 경로 탐색으로 8초 넘게 서 있는 일이
+; 흔한데(로그 06:34:23, 06:36:44), 그 시간까지 세면 막 몸을 돌리기 시작한 순간에 3인칭으로 돌아가게 된다.
+; 모니터가 돌지 않는 등의 경우를 위한 절대 상한은 fRestore3rdHardLimit초(타이머).
+float fRestore3rdActiveTime = 0.0
+float fRestore3rdHardLimit = 30.0 const
 ; 이동평균을 구하기 위한 샘플 개수. 타이머는 0.4초지만 매 틱마다 네이티브 호출 대기가 더해져
 ; 실제 샘플 간격은 약 0.65초다. (0.65초 * 12 = 약 8초)
 int iSampleHistorySize = 12 const
@@ -160,6 +202,42 @@ float fLastSampleDeltaZ = 0.0
 MonitorData[] sampleHistory
 int sampleHistoryIndex = 0
 int validSampleCount = 0
+; 버려진 샘플(Abnormal deltaTime: 지도/메뉴로 게임이 멈춘 구간 등)의 길이(초).
+; 다음에 저장되는 샘플의 "직전 공백"으로 sampleGapBefore에 기록해, 이동평균 창의 시간에서 뺀다.
+; (MonitorData 구조체는 세이브 호환 때문에 바꿀 수 없어 같은 인덱스의 별도 배열로 둔다.)
+float fPendingGapTime = 0.0
+float[] sampleGapBefore
+; 제자리에 서 있는 샘플이 연속으로 이어진 시간(초). 움직이거나 ResetPositionHistory()가 불리면 0으로 돌아간다.
+float fIdleAccumTime = 0.0
+; 한 샘플의 이동 속도(유닛/초)가 이 값을 넘으면 순간이동으로 보고 버린다. 달리기는 약 370, 로그에서 본 게이트 통과는 약 45000.
+float fTeleportSpeedThreshold = 3000.0 const
+; 이 시간 넘게 계속 서 있으면 막힌 것으로 본다. 경로 탐색으로 4~12초 서 있는 것은 정상이므로 그보다 넉넉하게 잡는다.
+; (예전에는 이동평균 창이 차는 약 9초 만에 지터로 판정됐다.)
+; 로그에서 본 "서 있다가 스스로 출발한" 최장 시간은 약 9초(R1.log), 재출발 포함 약 12초(A5.log)였다.
+; 20초로 두었더니 바위에 걸렸을 때 복구가 늦다는 느낌이 있어 14초로 줄였다. TODO: 로그를 더 모아 조정
+float fIdleStuckTimeout = 14.0 const
+; 걷다가 멈춘 경우의 판정 시간. 출발/재출발/ResetPathing/목적지 갱신 직후에는 경로 탐색으로 오래 서 있을 수 있어
+; fIdleStuckTimeout(14초)을 쓰지만, 이미 잘 걷던 중(이동 샘플 iIdleMidWalkMinMoves개 이상)에 멈춘 것은
+; 장애물에 걸린 경우가 대부분이라 더 빨리 판정한다. 가구가 모인 곳에서 매번 14초를 꼬박 기다리는 것이
+; 탈출 시간의 대부분이었다(2026-12-06). 로그에서 걷던 중 섰다가 스스로 다시 출발한 최장 시간은 약 6초.
+float fIdleStuckTimeoutMidWalk = 9.0 const
+int iIdleMidWalkMinMoves = 3 const
+float fIdleMidWalkMoveSpeed = 40.0 const
+int iMovesSinceRestart = 0
+; 모니터를 시작한 직후의 첫 샘플은 간격이 0.04초쯤이라 속도(거리/시간)가 터무니없이 크게 나온다.
+; (E1 로그 07:36:51: dt=0.0, dist=10 → 속도 250) 이런 샘플을 "정상 이동"으로 세면 출발 1초 만에 3인칭으로
+; 복귀하거나, 거의 걷지도 않았는데 "걷던 중"으로 분류된다. 속도로 이동 여부를 셀 때는 이 길이 이상인 샘플만 쓴다.
+float fMinSampleTimeForSpeed = 0.3 const
+; ResetPathing() 직후의 유예 시간(초). 리셋 직후에는 캐릭터가 멈췄다가 새 경로 쪽으로 몸을 돌린 뒤 출발하는데,
+; 제자리 회전의 발 디딤이 "Limp burst"로 잡히거나(E1 로그 02:13:27: 3인칭 복귀 리셋 2.7초 뒤),
+; 이 구간이 이동평균 창에 섞여 창이 차자마자 속도 미달로 판정돼(Papyrus.0 로그 02:27:43: 출발 4초 만에 jitterCase=4)
+; 방향을 잡고 출발하려는 순간 다시 리셋이 걸렸다. 유예 중의 샘플은 창에 넣지 않고 폭주 판정도 하지 않는다.
+; 로그에서 리셋 뒤 다시 움직이기까지 2~2.7초 걸렸다.
+float fPostResetGraceTime = 3.0 const
+float fLastPathingResetTime = 0.0
+; 제자리 정지 판정(fIdleStuckTimeout)을 잠시 보류하는 구간. HoldIdleCheck() 참조.
+float fIdleHoldStartTime = 0.0
+float fIdleHoldDuration = 0.0
 
 ; Footstep check 상태
 int property iFootstepCheckPhase = 0 auto hidden	; 0: not checking, 1: waiting for stabilize, 2: checking, 3: finished
@@ -450,13 +528,13 @@ Function PrepareForWalking()
 	; NOTE: 예전에는 PlayerRef.DrawWeapon()으로 무기 드로우 애니메이션을 이용해 카메라와
 	;       플레이어를 목적지 방향으로 정렬했지만, True Third Person(F4SE, nexus 109159)
 	;       처럼 weapon draw 상태에서도 카메라를 자유롭게 돌릴 수 있게 하는 모드가 등장했다. 그래서 항상 1인칭으로 강제 전환해
-	;       정렬한 뒤, TIMER_RESTORE_3RD_PERSON(2초)으로 3인칭으로 복귀한다.
+	;       정렬한 뒤, 3인칭으로 복귀한다(_Request3rdPersonRestore 참조).
 	;
 	; 2026.11.1 걷기 시작시 무조건 First Person으로 강제 전환하도록 바꾼다. 목표물 또는 근접 navmesh와 반대방향을 바라보고 있을 경우 발생하는 진동 등 이상행동 예방.
 	;if !AreAllFootstepChecksDone() || !IsFootstepSupported(0) || !IsFootstepSupported(1) || !IsFootstepSupported(2) || !IsFootstepSupported(3)
 		if GardenOfEden.Is3rdPersonVisible()
 			Game.ForceFirstPerson()
-			StartTimer(2.0, TIMER_RESTORE_3RD_PERSON)
+			_Request3rdPersonRestore()
 		endif
 	;endif
 
@@ -528,6 +606,7 @@ Function CleanupAfterWalking()
 	if !bIsPreparedForWalking
 		CancelTimer(TIMER_MONITOR_JITTER)
 		CancelTimer(TIMER_RESTORE_WALK_SPEED)
+		_Restore3rdPersonNow("walk ended")
 		CancelTimer(TIMER_RESTORE_3RD_PERSON)
 		CancelTimer(TIMER_OVER_ENCUMBRANCE_CHECK)
 		_DeleteCombatInputLayer()
@@ -539,6 +618,8 @@ Function CleanupAfterWalking()
 	bIsPreparedForWalking = false
 	CancelTimer(TIMER_MONITOR_JITTER)
 	CancelTimer(TIMER_RESTORE_WALK_SPEED)
+	; 3인칭 복귀를 기다리던 중에 걷기가 끝났으면 바로 되돌린다. (타이머만 취소하면 1인칭에 남는다.)
+	_Restore3rdPersonNow("walk ended")
 	CancelTimer(TIMER_RESTORE_3RD_PERSON)
 	CancelTimer(TIMER_OVER_ENCUMBRANCE_CHECK)
 	if AutoWalkScript.WalkSpeed != WalkSpeedSave
@@ -859,6 +940,32 @@ MonitorResult Function ExecuteSample(int walkSpeed, bool bIsSneaking, bool bIsRu
 					" sneak=" + bIsSneaking + \
 					" phase=" + iFootstepCheckPhase, 1)
 	endif
+	; 1인칭 전환 뒤 3인칭 복귀 대기 중이면, 정상 속도로 움직이는 샘플이 연속으로 나왔을 때 복귀한다.
+	if bRestore3rdPending && currentSample != None
+		if fLastSampleDeltaTime < fMinSampleTimeForSpeed
+			; 너무 짧은 샘플은 속도를 믿을 수 없으므로 세지도 지우지도 않는다.
+		elseif currentSample.speed >= _GetRestore3rdExpectedSpeed(walkSpeed, bIsSneaking) * fRestore3rdSpeedRatio
+			iRestore3rdGoodCount += 1
+		else
+			iRestore3rdGoodCount = 0
+		endif
+		if !_IsIdleSample(currentSample)
+			fRestore3rdActiveTime += fLastSampleDeltaTime
+		endif
+		if iRestore3rdGoodCount >= iRestore3rdGoodSamples
+			_Restore3rdPersonNow("moving")
+		elseif fRestore3rdActiveTime >= fRestore3rdMaxWait
+			_Restore3rdPersonNow("timeout")
+		endif
+	endif
+
+	; ResetPathing() 직후 유예 구간인지. (세이브에 남은 값이 현재 실시간보다 클 수 있으므로 음수는 제외한다.)
+	float sinceReset = Utility.GetCurrentRealTime() - fLastPathingResetTime
+	bool bInResetGrace = sinceReset >= 0.0 && sinceReset < fPostResetGraceTime
+	if bInResetGrace && bFootstepBurstDetected
+		Debug.Trace("AutoWalk: [MONITOR] " + sTickStamp + " Burst ignored: " + sinceReset + "s after ResetPathing.", 1)
+		bFootstepBurstDetected = false
+	endif
 	; 발자국 폭주/같은 발 연속은 이동평균 창을 기다리지 않고 즉시 판정한다.
 	; 타이머 지연으로 샘플이 버려진 경우(currentSample == None)에도 CollectSample()이 판정해 두었으므로 먼저 확인한다.
 	if bFootstepBurstDetected
@@ -873,9 +980,92 @@ MonitorResult Function ExecuteSample(int walkSpeed, bool bIsSneaking, bool bIsRu
 		return result
 	endif
 
+	; 제자리에 완전히 서 있는 샘플(이동/애니메이션/발자국 없음)은 이동평균 창에 넣지 않는다.
+	; 출발/재출발/ResetPathing 직후에는 그리드 DB 검색과 엔진의 경로 탐색 때문에 4~12초쯤 서 있다가 걷기 시작하는 일이 흔하다.
+	; 이 샘플이 창에 들어가면 발자국 비율이 0이거나 낮게 나와 "zero/insufficient footstep events"로 오탐하고,
+	; 그 ResetPathing이 경로 탐색을 다시 시작시켜 또 서 있게 되는 악순환이 생긴다.
+	; (R1 테스트 로그 09:57:40~09:57:59: 서 있는 동안 ResetPathing 3회 연속, 1인칭 강제 전환)
+	; 다만 fIdleStuckTimeout 넘게 계속 서 있으면 실제로 막힌 것으로 보고 지터로 보고해 ResetPathing을 시도하게 한다.
+	; 제자리 회전(yaw)은 따지지 않는다: 새 경로 쪽으로 몸을 돌리는 정상 동작이고, 회전 댄스는 발자국 이벤트가 쏟아지므로 여기에 해당하지 않는다.
+	if _IsIdleSample(currentSample)
+		float sinceHold = Utility.GetCurrentRealTime() - fIdleHoldStartTime
+		if sinceHold >= 0.0 && sinceHold < fIdleHoldDuration
+			; 새 목적지 계산을 기다리며 서 있는 중이다. 막힌 것이 아니므로 시간을 쌓지 않는다.
+			fIdleAccumTime = 0.0
+			fPendingGapTime += fLastSampleDeltaTime
+			return result
+		endif
+		fIdleAccumTime += fLastSampleDeltaTime
+		float idleTimeout = fIdleStuckTimeout
+		if iMovesSinceRestart >= iIdleMidWalkMinMoves
+			idleTimeout = fIdleStuckTimeoutMidWalk
+		endif
+		; 창에 넣지 않는 시간은 걸은 시간이 아니므로 버려진 샘플과 같이 공백으로 기록해 창 시간에서 뺀다.
+		; 빼지 않으면 걷다가 멈춘 경우 창 시간만 늘어나 발자국 비율이 희석되고, 14초를 기다리지 않고
+		; "insufficient footstep events"로 판정된다. (R7 테스트 로그 10:59:53: 7초 서 있었는데 감지)
+		fPendingGapTime += fLastSampleDeltaTime
+		if fIdleAccumTime < idleTimeout
+			return result
+		endif
+		Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Detected potential jittering: standing still for " + fIdleAccumTime + "s. (limit=" + idleTimeout + ", movesBefore=" + iMovesSinceRestart + ")", 1)
+		fIdleAccumTime = 0.0
+		if bIsSneaking == false
+			result.resultCode = EXECUTE_SAMPLE_RESULT_JITTER_DETECTED
+		endif
+		return result
+	endif
+	fIdleAccumTime = 0.0
+	if currentSample.speed > fIdleMidWalkMoveSpeed && fLastSampleDeltaTime >= fMinSampleTimeForSpeed
+		iMovesSinceRestart += 1
+	endif
+
+	if bInResetGrace
+		; 리셋 직후 방향을 잡는 구간의 샘플은 창에 넣지 않고 공백으로 기록한다.
+		fPendingGapTime += fLastSampleDeltaTime
+		iSlideSampleCount = 0
+		return result
+	endif
+
+	; 미끄러짐 조기 판정. 발자국 이벤트가 나오는 애니메이션으로 확인됐거나 진단 중일 때만 본다
+	; (발자국 이벤트가 없는 애니메이션은 항상 0이므로 제외. 아래 창 기반 "zero footstep" 규칙과 같은 조건).
+	if fLastSampleDeltaTime < fMinSampleTimeForSpeed
+		; 너무 짧은 샘플은 판단하지 않는다.
+	elseif currentSample.speed > fSlideMinSpeed && currentSample.footstepsLeft + currentSample.footstepsRight == 0
+		iSlideSampleCount += 1
+	else
+		iSlideSampleCount = 0
+	endif
+	if iSlideSampleCount >= iSlideSampleLimit
+		iSlideSampleCount = 0
+		if bIsSneaking == false && walkSpeed >= 0 && walkSpeed <= 3 && (iFootstepCheckPhase > 0 || IsFootstepSupported(walkSpeed))
+			Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Detected potential jittering: sliding (moving without footsteps) for " + iSlideSampleLimit + " samples. speed=" + currentSample.speed + ", anim=" + currentSample.animSpeed, 1)
+			Debug.Notification("AutoWalk: DEBUG: Jittering detected!: sliding")
+			result.resultCode = EXECUTE_SAMPLE_RESULT_JITTER_DETECTED
+			return result
+		endif
+	endif
+
 	; 히스토리 배열에 샘플 저장 (Ring Buffer)
 	int currentSampleIndex = sampleHistoryIndex
+	; 좌우 발자국 수가 균형인데(차이 1 이하, 양쪽 다 있음) 같은 발 연속이 1~2회 찍힌 샘플은 실제 절뚝임이 아니라
+	; 발자국 이벤트 두 개의 처리 순서가 뒤바뀐 것이다(좌우좌우가 좌좌우우로 도착). 정상 달리기에서도 나오며,
+	; 창 평균에 넣으면 "excessive non-alternating footsteps"로 오탐한다.
+	; (2026-12-06 로그 03:05:48, 04:18:11: 초당 300 안팎으로 달리던 중 AvgLimpCount=0.33, 좌우 합 13/14, 20/21)
+	; 전체 로그 집계: 초당 150 넘게 이동 중인 limp=2 샘플 24개는 전부 좌우 차이 1 이하였고,
+	; 실제 이상 동작(회전 댄스 등)은 limp와 좌우 차이가 함께 3 이상이었다. [SAMPLE] 로그에는 원래 값이 남는다.
+	int limpLRDiff = currentSample.footstepsLeft - currentSample.footstepsRight
+	if limpLRDiff < 0
+		limpLRDiff = -limpLRDiff
+	endif
+	if currentSample.limpCount > 0 && currentSample.limpCount <= 2 && limpLRDiff <= 1 && currentSample.footstepsLeft > 0 && currentSample.footstepsRight > 0
+		currentSample.limpCount = 0
+	endif
 	sampleHistory[sampleHistoryIndex] = currentSample
+	if sampleGapBefore == None || sampleGapBefore.Length != iSampleHistorySize
+		sampleGapBefore = new float[iSampleHistorySize] ; 이 변수가 없던 세이브
+	endif
+	sampleGapBefore[sampleHistoryIndex] = fPendingGapTime
+	fPendingGapTime = 0.0
 	sampleHistoryIndex = (sampleHistoryIndex + 1) % iSampleHistorySize
 	if validSampleCount < iSampleHistorySize
 		validSampleCount += 1
@@ -929,6 +1119,17 @@ MonitorResult Function ExecuteSample(int walkSpeed, bool bIsSneaking, bool bIsRu
 	float newestTime = sampleHistory[newestIndex].sampleTime
 	float oldestTime = sampleHistory[oldestIndex].sampleTime
 	float totalWindowTime = newestTime - oldestTime
+	; 창 안에서 버려진 구간(지도/메뉴로 멈춘 시간 등)은 걸은 시간이 아니므로 뺀다.
+	; 빼지 않으면 그 시간만큼 발자국 비율과 DistancePerSec가 희석되어 "insufficient footstep events"로 오탐한다.
+	; (A5 테스트 로그: 7.2초 공백이 창에 포함되어 정상 보행인데 LeftRatePerSec=0.71)
+	; 가장 오래된 샘플 앞의 공백은 창 밖이므로 제외한다.
+	i = 0
+	while i < validSampleCount
+		if i != oldestIndex
+			totalWindowTime -= sampleGapBefore[i]
+		endif
+		i += 1
+	endWhile
 
 	float leftRatePerSec = 0.0
 	float rightRatePerSec = 0.0
@@ -1120,6 +1321,17 @@ float Function GetExpectedFootstepRate(int walkSpeed)
 	return 0.0
 EndFunction
 
+; 3인칭 복귀 판정에 쓰는 기대 속도.
+; 은신 중에는 WalkSpeed와 상관없이 걷기 수준(실측 약 110/s, WalkSpeed=2)으로만 움직이므로
+; 걷기 기대 속도를 넘지 않게 한다. 그러지 않으면 '움직임 확인'이 안 돼 8초 timeout까지 1인칭으로 남는다.
+float Function _GetRestore3rdExpectedSpeed(int walkSpeed, bool bIsSneaking)
+	float expected = GetExpectedDistancePerSec(walkSpeed)
+	if bIsSneaking && expected > fExpectedWalkDistancePerSec
+		expected = fExpectedWalkDistancePerSec
+	endif
+	return expected
+EndFunction
+
 float Function GetExpectedDistancePerSec(int walkSpeed)
 	if walkSpeed == 0
 		return fExpectedWalkDistancePerSec
@@ -1239,6 +1451,17 @@ bool Function AreAllFootstepChecksDone()
 	return bWalkFootstepChecked && bFastWalkFootstepChecked && bJogFootstepChecked && bRunFootstepChecked
 EndFunction
 
+; 제자리 정지 판정을 seconds초 동안 보류한다. 0을 주면 보류를 끝내고 정지 시간을 처음부터 다시 센다.
+; 걷는 중 커스텀 마커를 바꾸면 새 목적지 계산(그리드 검색 9~10초 + 지면 높이 측정 약 4초)이 끝날 때까지
+; 캐릭터가 서서 기다리는데, 이것이 14초를 넘겨 "standing still"로 오탐했다. (E1 로그 02:13:21, 02:13:58)
+; 계산 결과가 오지 않는 경우에도 seconds가 지나면 판정이 다시 살아난다.
+Function HoldIdleCheck(float seconds)
+	fIdleAccumTime = 0.0
+	iMovesSinceRestart = 0 ; 목적지가 바뀌면 경로를 새로 잡으므로 출발 직후와 같은 기준(14초)을 쓴다
+	fIdleHoldStartTime = Utility.GetCurrentRealTime()
+	fIdleHoldDuration = seconds
+EndFunction
+
 Function ResetPositionHistory()
 	lastPositionX = PlayerRef.GetPositionX()
 	lastPositionY = PlayerRef.GetPositionY()
@@ -1248,6 +1471,11 @@ Function ResetPositionHistory()
 	sampleHistory = new MonitorData[iSampleHistorySize]
 	sampleHistoryIndex = 0
 	validSampleCount = 0
+	sampleGapBefore = new float[iSampleHistorySize]
+	fPendingGapTime = 0.0
+	fIdleAccumTime = 0.0
+	iSlideSampleCount = 0
+	iMovesSinceRestart = 0
 	Debug.Trace("AutoWalk: [MONITOR] Player Position History Reset.", 1)
 EndFunction
 
@@ -1259,6 +1487,13 @@ Function ResetFootstepCounters()
 	currentNotAlternatingCount = 0
 	bFootstepBurstDetected = false
 	Debug.Trace("AutoWalk: [MONITOR] Footstep Counters Reset.", 1)
+EndFunction
+
+; 제자리에 서 있는 샘플인지(이동/애니메이션 없음. 제자리 회전은 허용).
+; 서 있는 동안에도 발자국 이벤트가 가끔 하나씩 온다(R1/R7 로그: dist=0, anim=0인데 L=1). 이것을 "움직임"으로 보면
+; 정지 시간 누적이 계속 0으로 돌아가므로 한 샘플에 1개까지는 정지로 본다. 회전 댄스는 한쪽 발이 샘플당 3회 이상이다.
+bool Function _IsIdleSample(MonitorData s)
+	return s.distance < 1.0 && Math.Abs(s.animSpeed) < 1.0 && (s.footstepsLeft + s.footstepsRight) <= 1
 EndFunction
 
 float Function _GetAngularDistance(float currentYaw, float lastYaw)
@@ -1288,7 +1523,7 @@ MonitorData Function CollectSample()
 	float currentZ = PlayerRef.GetPositionZ()
 	float currentYaw = PlayerRef.GetAngleZ()
 
-	if deltaTime > fMonitorInterval * 3.0
+	if deltaTime > fMaxSampleDeltaTime
 		float gapDX = currentX - lastPositionX
 		float gapDY = currentY - lastPositionY
 		Debug.Trace("AutoWalk: [MONITOR] " + sTickStamp + " Abnormal deltaTime detected: " + deltaTime + "s, discarding sample. dist=" + Math.sqrt(gapDX*gapDX + gapDY*gapDY) + \
@@ -1296,6 +1531,7 @@ MonitorData Function CollectSample()
 		; 진동 지터의 발자국 이벤트 폭주가 타이머를 밀어낸 경우일 수 있으므로 버리기 전에 폭주 여부만 확인한다.
 		; 구간이 길어 같은 발 연속 횟수는 정상 보행에서도 쌓일 수 있으니 초당 발자국 수만 본다.
 		_CheckFootstepBurst(deltaTime, false)
+		fPendingGapTime += deltaTime
 		lastPositionX = currentX
 		lastPositionY = currentY
 		lastPositionZ = currentZ
@@ -1314,6 +1550,23 @@ MonitorData Function CollectSample()
 	float deltaZ = currentZ - lastPositionZ
 	float actualDistance = Math.sqrt(deltaX*deltaX + deltaY*deltaY)
 	float actualSpeed = actualDistance / deltaTime
+	if actualSpeed > fTeleportSpeedThreshold
+		; 걸어서는 나올 수 없는 속도 = 순간이동(문/게이트 통과로 월드스페이스나 셀이 바뀜).
+		; 이 샘플이 창에 들어가면 DistancePerSec가 수천으로 튀어 jitterCase=2로 오탐한다.
+		; (R6 테스트 로그: Diamond City 게이트를 나가는 순간 dist=29892, 8초 뒤 jitterCase=2 → 1인칭 강제 전환)
+		; 타이머 지연 샘플과 같은 방식으로 버린다.
+		Debug.Trace("AutoWalk: [MONITOR] " + sTickStamp + " Teleport detected: dist=" + actualDistance + " in " + deltaTime + "s, discarding sample.", 1)
+		fPendingGapTime += deltaTime
+		lastPositionX = currentX
+		lastPositionY = currentY
+		lastPositionZ = currentZ
+		lastPositionYaw = currentYaw
+		lastSampleTime = currentTime
+		currentSampleLeftFootsteps = 0
+		currentSampleRightFootsteps = 0
+		currentNotAlternatingCount = 0
+		return None
+	endif
 	fLastSampleDeltaTime = deltaTime
 	fLastSampleDeltaZ = deltaZ
 
@@ -1354,7 +1607,7 @@ Function _CheckFootstepBurst(float deltaTime, bool bCheckLimp)
 	if footsteps >= iFootstepBurstMinCount && footstepRate >= fFootstepBurstRatePerSec
 		bFootstepBurstDetected = true
 		Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Footstep burst: footsteps=" + footsteps + " in " + deltaTime + "s (rate=" + footstepRate + "/s), LeftSteps=" + currentSampleLeftFootsteps + ", RightSteps=" + currentSampleRightFootsteps, 1)
-	elseif bCheckLimp && currentNotAlternatingCount >= iLimpBurstCount
+	elseif bCheckLimp && currentNotAlternatingCount >= iLimpBurstCount && currentNotAlternatingCount as float / deltaTime >= fLimpBurstRatePerSec
 		bFootstepBurstDetected = true
 		Debug.Trace("AutoWalk: [JITTER] " + sTickStamp + " Limp burst: NotAlternatingCount=" + currentNotAlternatingCount + " in " + deltaTime + "s, LeftSteps=" + currentSampleLeftFootsteps + ", RightSteps=" + currentSampleRightFootsteps, 1)
 	endif
@@ -1497,7 +1750,6 @@ int Function _ProcessFootstepCheck(int walkSpeed, bool bIsSneaking, bool bIsRunn
 			else
 				; 방향전환 중일때 IsRunning이 일시적으로 ExpectedRunning과 반대로 나오는 경우가 있다. 문제로 보아야 하나? 일단 무시하고 진행. 로그는 남긴다.
 				Debug.Trace("AutoWalk: [MONITOR] Footstep check skipped due to unexpected player state. WalkSpeed=" + walkSpeed + ", IsRunning=" + bIsRunning + ", ExpectedRunning=" + GetExpectedRunning(walkSpeed), 1)
-				Debug.Notification("AutoWalk: DEBUG: Unable to detect footstep. bIsRunning=" + bIsRunning + ", ExpectedRunning=" + GetExpectedRunning(walkSpeed))
 				;iFootstepCheckPhase = 0
 			endif
 		endif
@@ -1633,12 +1885,16 @@ Event OnTimer(int timerID)
 		int rc = result.resultCode
 		if rc == EXECUTE_SAMPLE_RESULT_JITTER_DETECTED
 			Debug.Trace("AutoWalk: OnTimer: " + sTickStamp + " Jitter detected! Call ResetPathing(): TryCount=" + ResetPathingTryCount, 1)
-			; 마지막 재시도로부터 MinResetPathingInterval 이상 지났으면 누적 카운트를 초기화한다.
-			; 같은 에스컬레이션 상황 안에서만 카운트가 의미 있으므로, 간격이 지난 뒤의 지터는 새로 시작된 문제로 본다.
-			if Utility.GetCurrentRealTime() - LastResetPathingTime >= MinResetPathingInterval
+			; 마지막 지터 리셋 위치에서 충분히 벗어났으면 그 리셋은 성공한 것이므로 누적 카운트를 초기화한다.
+			; 같은 자리에서 반복되는 지터만 카운트가 쌓인다.
+			float resetDX = PlayerRef.GetPositionX() - fLastJitterResetX
+			float resetDY = PlayerRef.GetPositionY() - fLastJitterResetY
+			float movedSinceReset = Math.sqrt(resetDX * resetDX + resetDY * resetDY)
+			if ResetPathingTryCount > 0 && movedSinceReset > fResetRetryProgressDistance
+				Debug.Trace("AutoWalk: OnTimer: Moved " + movedSinceReset + " since last jitter reset. Clearing TryCount.", 1)
 				ResetPathingTryCount = 0
 			endif
-			if Utility.GetCurrentRealTime() - LastResetPathingTime < MinResetPathingInterval && ResetPathingTryCount >= MaxResetPathingTryCount
+			if ResetPathingTryCount >= iMaxJitterResetRetry
 				Debug.Trace("AutoWalk: OnTimer: Max ResetPathingTryCount reached. giving up.", 1)
 				if AutoWalkScript.IsWalking()
 					var[] eventData = new var[1]
@@ -1651,6 +1907,11 @@ Event OnTimer(int timerID)
 				ResetPathingTryCount += 1
 				Debug.Trace("AutoWalk: OnTimer: ResetPathingTryCount=" + ResetPathingTryCount, 1)
 				LastResetPathingTime = Utility.GetCurrentRealTime()
+				fLastJitterResetX = PlayerRef.GetPositionX()
+				fLastJitterResetY = PlayerRef.GetPositionY()
+				; 1인칭 전환은 빼면 안 된다. 2026-12-06에 1인칭 전환 없이 ResetPathing(false, false)만 해 보았더니
+				; 가구가 모인 곳에서 5번 연속(03:42:37~03:43:45) 리셋 뒤에도 그대로 서 있었다.
+				; 1인칭 전환이 있을 때는 같은 곳에서 리셋 5~6초 뒤에 출발했다.
 				ResetPathing(true, false)
 				if AutoWalkScript.IsWalking()
 					StartMonitoring()
@@ -1721,13 +1982,15 @@ Event OnTimer(int timerID)
 			Debug.Trace("AutoWalk: OnTimer: WalkSpeed is already " + AutoWalkScript.WalkSpeed + ", no restoration needed.", 1)
 		endif
 	elseif timerID == TIMER_RESTORE_3RD_PERSON
-		Debug.Trace("AutoWalk: OnTimer: Restoring 3rd person view", 1)
-		Game.ForceThirdPerson()
-		; GetCameraCurrentZoomOffset is None???
-		;Debug.Notification("AutoWalk: After ForceThirdPerson: zoom=" + GardenOfEden2.GetCameraCurrentZoomOffset())
-		Utility.Wait(0.1)
-		; 시점 복원은 걷기가 끝났어도 해야 하지만, ResetPathing()은 걷는 중일 때만 의미가 있다(내부 가드가 처리).
-		ResetPathing(force1stPerson = false, withIdle = false)
+		; 정상 이동이 확인되지 않은 채 절대 상한 시간이 지났다. (예전 버전의 세이브에 남아 있던 타이머도 여기로 온다.)
+		bRestore3rdPending = true
+		_Restore3rdPersonNow("hard limit")
+		; [실험 2026-12-06] 예전에는 여기서 ResetPathing(false, false)을 한 번 더 호출했다. 1인칭 리셋으로 이미 출발한
+		; 캐릭터를 다시 세워서 복구가 늦어지므로(로그 03:10:10: 달리던 중 4초 정지, 03:14:36: 다시 완전히 멈춤) 뺐다.
+		; 처음 뺐을 때 출발 직후 미끄러짐(걷는 동작 없이 이동)이 나와서 되살렸지만, 이 호출이 있는 빌드에서도
+		; 같은 미끄러짐이 나왔다(로그 04:46:23). 따라서 이 호출이 미끄러짐을 막는다는 근거는 없다.
+		; 미끄러짐은 ExecuteSample()의 조기 판정(iSlideSampleLimit)이 잡는다.
+		; 뺀 뒤 미끄러짐이 눈에 띄게 잦아지면 되살릴 것.
 	elseif timerID == TIMER_OVER_ENCUMBRANCE_CHECK
 		Debug.Trace("AutoWalk: OnTimer: Checking over encumbrance...") 
 		CheckEncumbranceState()
@@ -1791,12 +2054,32 @@ function ResetPathing(bool force1stPerson = false, bool withIdle = false)
 		endif
 		Game.ForceFirstPerson()
 	endif
+	fLastPathingResetTime = Utility.GetCurrentRealTime()
 	PlayerRef.EvaluatePackage(true)
 	if restore3rdPerson
-		CancelTimer(TIMER_RESTORE_3RD_PERSON)
-		StartTimer(3.0, TIMER_RESTORE_3RD_PERSON)
+		_Request3rdPersonRestore()
 	endif
 endFunction
+
+; 1인칭으로 강제 전환한 뒤 3인칭 복귀를 예약한다. 실제 복귀는 ExecuteSample()이 정상 이동을 확인했을 때,
+; 또는 fRestore3rdMaxWait초 뒤의 타이머에서 한다.
+Function _Request3rdPersonRestore()
+	bRestore3rdPending = true
+	iRestore3rdGoodCount = 0
+	fRestore3rdActiveTime = 0.0
+	CancelTimer(TIMER_RESTORE_3RD_PERSON)
+	StartTimer(fRestore3rdHardLimit, TIMER_RESTORE_3RD_PERSON)
+EndFunction
+
+Function _Restore3rdPersonNow(string reason)
+	if !bRestore3rdPending
+		return
+	endif
+	bRestore3rdPending = false
+	CancelTimer(TIMER_RESTORE_3RD_PERSON)
+	Debug.Trace("AutoWalk: OnTimer: Restoring 3rd person view (" + reason + ")", 1)
+	Game.ForceThirdPerson()
+EndFunction
 
 
 ;/ Player rotation approaches tried, in order:

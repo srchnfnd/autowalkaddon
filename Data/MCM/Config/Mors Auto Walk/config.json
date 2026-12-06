@@ -396,7 +396,9 @@
           "text": "Show/Hide User Marker",
           "help": "Show/Hide User Marker on world map.",
           "valueOptions": {
-            "sourceType": "ModSettingBool"
+            "sourceType": "PropertyValueBool",
+            "sourceForm": "Mors Auto Walk Addon.esp|00D",
+            "propertyName": "bDisplayUserMarkers"
           },
           "action": {
             "type": "CallFunction",

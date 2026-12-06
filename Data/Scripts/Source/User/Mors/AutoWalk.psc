@@ -109,6 +109,14 @@ endStruct
 string StopReason = ""
 string dstName = "" ; to store the name of the last selected destination (primary use in notification when resuming walking)
 int TimerMenuKeyDown = 10 ; ID of the hotkey timer
+; ----- 메뉴에 먹힌 단축키 뗌(OnControlUp) 감지용 -----
+; 단축키를 누르자마자 Pip-Boy를 열면 키를 떼는 이벤트가 메뉴에 먹혀 OnControlUp이 오지 않는다.
+; TimerMenuKeyDown은 게임 시간 타이머라 메뉴가 열려 있는 동안 멈췄다가 메뉴를 닫은 뒤에 발동하므로,
+; 짧게 눌렀는데도 "길게 누름"으로 처리되어 목적지 메뉴가 떠 버린다.
+; 누른 실제 시각과 OnControlUp 수신 여부를 기록해 두고 OnTimer에서 이 경우를 가려낸다.
+float HotkeyDownRealTime = 0.0
+bool bHotkeyUpSeen = true
+float HOTKEY_TIMER_STALL_MARGIN = 2.0 const
 CustomEvent SceneStopped ; Custom event we sent from scene.OnEnd() handlers
 int iWorldSpace = -1 ; 0: Commonwealth, 1: Far Harbor, 2: Nuka World
 bool bStopNotification = true ; whether to show notification/messagebox when walking stops (we toggle this depending on the reason we are stopping - if the reason we stopped is due to user action, we set it to false)
@@ -139,7 +147,28 @@ float arrivalCheckInterval = 3.0
 
 bool bContinueWalkingToCustomMarker = false
 
+; ----- 커스텀 목적지 계산에 사용한 Pip-Boy 마커 좌표 -----
+; 단축키를 누른 시점과 실제 출발 시점 사이(전투 정리 대기, 메뉴 대기, 로드 직후 지연 등)에 유저가
+; Pip-Boy에서 마커를 새로 찍었는지 판별하기 위해 기록한다.
+; OnPlayerMapMarkerStateChange 이벤트는 우리 자신의 SetPlayerMapMarker(정적 마커로 스냅)에도 발생하므로
+; 이벤트가 아니라 "현재 마커 좌표"를 아래 두 좌표와 비교해서 판정한다.
+;   Raw : 목적지를 계산할 때 읽은 마커 좌표
+;   Snap: UpdateCustomDestination()에서 우리가 SetPlayerMapMarker로 옮겨 놓은 좌표
+float CustomMarkerRawX = 0.0
+float CustomMarkerRawY = 0.0
+float CustomMarkerSnapX = 0.0
+float CustomMarkerSnapY = 0.0
+bool bCustomMarkerPosValid = false
+float CUSTOM_MARKER_MOVE_TOLERANCE = 50.0 const
+; 걷는 도중 유저가 마커를 옮겨서 목적지 재설정(RetargetCustomDestinationWhileWalking)이 메뉴가 닫히기를 기다리는 중인지.
+; 기다리는 동안 마커를 여러 번 옮겨도 재설정은 한 번만, 마지막 위치로 한다.
+bool bRetargetPending = false
+; 단축키 짧게 누름으로 시작한 출발 처리(GetCustomDstMarker() 등 latent 호출)가 아직 진행 중인지.
+; 연타하면 OnControlUp이 겹쳐 실행되어 출발이 두 번 걸리므로(A6 테스트 로그: STARTING/WALKING 2회) 겹친 것은 무시한다.
+bool bHotkeyStartBusy = false
+
 string DIALOGUE_MENU = "DialogueMenu" const
+string PIPBOY_MENU = "PipboyMenu" const
 bool bDialogueDuringStart = false ; 출발 준비(PrepareForWalking) 중 대화 시작 감지용
 
 Mors:AutoWalkMarkerDB Property MarkerDBScript Auto const 
@@ -157,6 +186,8 @@ EndEvent
 
 Event Actor.OnPlayerLoadGame(Actor sender)
 	SUP_F4SE.RegisterForSUPEvent("OnPlayerMapMarkerStateChange", self as Form, "Mors:AutoWalk", "OnPlayerMapMarkerStateChange", true, false)
+	bRetargetPending = false
+	bHotkeyStartBusy = false
 EndEvent
 
 function ShowMenu() 
@@ -239,6 +270,10 @@ function OnDestinationSelect(int callback_type, var [] args)
 		else
 			; arg is DstEntry
 			bContinueWalkingToCustomMarker = false
+			; 이전 커스텀 목적지를 잊는다. 남겨 두면 도착 판정(TimerCheckArrival)과 SceneStopped(WALKING)의
+			; 거리 계산이 메뉴에서 고른 목적지가 아니라 예전 커스텀 마커 기준으로 이루어진다.
+			CurrentCustomDstMarker = None
+			bCustomMarkerPosValid = false
 			Debug.Trace("AutoWalk: OnDestinationSelect: entry=" + entry, 1)
 			dstName = entry.name
 			if entry.dstMarker
@@ -274,17 +309,106 @@ Function OnPlayerMapMarkerStateChange(bool wasAdded, WorldSpace currentWorldSpac
 		bContinueWalkingToCustomMarker = true
 		Debug.Trace("AutoWalk: OnPlayerMapMarkerStateChange(): selection type changed to custom marker")
 	endif
+	; 커스텀 마커로 걷는 도중에 유저가 마커를 다른 곳에 새로 찍었으면 새 마커로 목적지를 바꾼다.
+	; (걷는 중에도 Pip-Boy 지도를 열 수 있게 해 주는 모드가 있다.)
+	; 이 이벤트는 우리 자신의 SetPlayerMapMarker(스냅)에도 발생하므로 좌표로 유저의 변경만 가려낸다.
+	; 마커 삭제(wasAdded=false)는 대상이 아니다. 지금 걷고 있는 목적지로 계속 간다.
+	if wasAdded && bWalking && !bRetargetPending && IsWalkingToCustomMarker() && !IsKnownCustomMarkerPos(posX, posY)
+		RetargetCustomDestinationWhileWalking()
+	endif
+EndFunction
+
+; Scene을 시작/재시작하면 안 되는 메뉴가 열려 있는지.
+; 메뉴가 열린 채로 SetPlayerAIDriven(true)가 걸리면 그 메뉴를 닫을 수 없게 된다.
+; Pip-Boy를 열어도 게임이 멈추지 않게 해 주는 모드(nexus 112136)에서는 지도가 열려 있어도
+; Utility.IsInMenuMode()가 false일 수 있으므로 Pip-Boy 메뉴는 따로 확인한다.
+bool Function IsMenuBlockingStart()
+	return Utility.IsInMenuMode() || UI.IsMenuOpen(PIPBOY_MENU)
+EndFunction
+
+; 현재 목적지가 커스텀 마커인지.
+bool Function IsWalkingToCustomMarker()
+	return CurrentCustomDstMarker != None && DstMarker.GetReference() == CurrentCustomDstMarker
+EndFunction
+
+; 걷는 도중 Pip-Boy 커스텀 마커가 바뀌었을 때 새 마커로 목적지를 다시 계산하고 Scene을 재시작한다.
+; 목적지 마커가 멀리 옮겨지므로 Travel 패키지가 경로를 새로 잡도록 속도 변경 때처럼 RESTARTING을 거친다.
+Function RetargetCustomDestinationWhileWalking()
+	bRetargetPending = true
+	Debug.Trace("AutoWalk: RetargetCustomDestinationWhileWalking(): custom marker changed while walking. gen=" + WalkGeneration + ", state=" + GetState(), 1)
+	; 메뉴가 열린 채로 Scene을 재시작하면 SetPlayerAIDriven(true)가 다시 걸리면서 Pip-Boy를 닫을 수 없게 된다.
+	; 메뉴가 닫힐 때까지 기다린다. (Utility.Wait()는 메뉴 모드에서 시간이 흐르지 않으므로 닫힌 뒤에 반환된다.)
+	while IsMenuBlockingStart()
+		Utility.Wait(0.1)
+	endWhile
+	bRetargetPending = false
+
+	; 기다리는 사이 상황이 바뀌었을 수 있으므로 전부 다시 확인한다.
+	string curState = GetState()
+	if !bWalking || curState == "STOPPING" || curState == "STOPPED" || !IsWalkingToCustomMarker()
+		Debug.Trace("AutoWalk: RetargetCustomDestinationWhileWalking(): no longer walking to a custom marker (state=" + curState + "). Ignoring.", 1)
+		return
+	endif
+	SUP_F4SE:SUPReferenceInfo pipboyMarker = SUP_F4SE.GetPlayerMapMarkerInfo()
+	if !pipboyMarker || !pipboyMarker.exists
+		Debug.Trace("AutoWalk: RetargetCustomDestinationWhileWalking(): custom marker no longer exists. Keeping current destination.", 1)
+		return
+	endif
+	if IsKnownCustomMarkerPos(pipboyMarker.X, pipboyMarker.Y)
+		Debug.Trace("AutoWalk: RetargetCustomDestinationWhileWalking(): marker is back at the current destination. Nothing to do.", 1)
+		return
+	endif
+
+	Debug.Trace("AutoWalk: RetargetCustomDestinationWhileWalking(): (" + CustomMarkerRawX as Int + ", " + CustomMarkerRawY as Int + ") -> (" + pipboyMarker.X as Int + ", " + pipboyMarker.Y as Int + ")", 1)
+	ObjectReference newMarker = GetCustomDstMarker()
+	if newMarker == None
+		Debug.Trace("AutoWalk: RetargetCustomDestinationWhileWalking(): failed to recalculate destination. Keeping current destination.", 1)
+		return
+	endif
+	CurrentCustomDstMarker = newMarker
+	dstName = "Custom Destination"
+	DstMarker.ForceRefTo(newMarker)
+	Debug.Notification("AutoWalk: Custom marker changed. Heading to the new marker.")
+	; 새 목적지 계산이 끝날 때까지(UpdateCustomDestination) 서서 기다리는 것을 막힌 것으로 오인하지 않게 한다.
+	AWR_JitterMonitor.HoldIdleCheck(30.0)
+
+	; STARTING/RESTARTING 중이면 Scene이 곧 새 목적지로 시작하므로 재시작을 겹쳐 걸지 않는다.
+	if GetState() == "WALKING"
+		if AWR_JitterMonitor.iFootstepCheckPhase > 0
+			; 재시작은 발자국 진단 결과를 오염시키므로 진단을 먼저 중단한다(Sneak 전환 때와 같은 처리).
+			Debug.Trace("AutoWalk: RetargetCustomDestinationWhileWalking(): aborting footstep check before restart.", 1)
+			Debug.Notification("AutoWalk: Footstep check postponed.")
+			AWR_JitterMonitor.AbortFootstepCheck(false)
+		endif
+		; 진단 중단 사이에 걷기가 멈췄을 수 있으므로 한 번 더 확인한다.
+		if GetState() == "WALKING"
+			; 재시작하면 잠깐 멈췄다가 방향을 틀어 다시 출발한다. 그 구간이 지터 감지의 이동 평균에 섞이면
+			; "발자국 부족"으로 오탐해서 ResetPathing(1인칭 강제 전환)이 걸리므로(G2 테스트 로그에서 확인)
+			; 샘플 이력을 비우고 새로 모으게 한다.
+			AWR_JitterMonitor.ResetPositionHistory()
+			AWR_JitterMonitor.ResetFootstepCounters()
+			BeginNewWalkGeneration()
+			GoToState("RESTARTING")
+		endif
+	endif
 EndFunction
 
 event OnControlUp(string _ctl, float _time)
 	Debug.Trace("AutoWalk: OnControlUp(): key=" + _ctl + ", time=" + _time, 1)
 	if _ctl == "MorsAutoWalkHotkey1"
 		if _time < HotkeyHoldTime
+			; 짧게 누른 경우에만 표시한다. 길게 누른 뒤 뗀 것은 타이머가 메뉴를 띄워야 하므로 표시하지 않는다.
+			bHotkeyUpSeen = true
 			CancelTimer(TimerMenuKeyDown)
 			if bWalking || MorsAW_Scene.IsPlaying()
 				bStopNotification = false
 				GoToState("STOPPING")
 			else
+				if bHotkeyStartBusy
+					Debug.Trace("AutoWalk: OnControlUp: previous start is still in progress. Ignoring.", 1)
+					return
+				endif
+				bHotkeyStartBusy = true
 				if bContinueWalkingToCustomMarker
 					; If a message appears inside GetCustomDstMarker() indicating that the database needs to be rebuilt
 					; in this situation (when the user briefly presses to attempt to continue walking to the existing destination),
@@ -293,6 +417,7 @@ event OnControlUp(string _ctl, float _time)
 						Debug.Trace("AutoWalk: OnControlUp: DB not ready. falling back to normal walking.", 1)
 						bContinueWalkingToCustomMarker = false
 						StartWalking()
+						bHotkeyStartBusy = false
 						return
 					endif
 					CurrentCustomDstMarker = GetCustomDstMarker()
@@ -300,6 +425,12 @@ event OnControlUp(string _ctl, float _time)
 					if CurrentCustomDstMarker
 						dstName = "Custom Destination"
 						StartWalkingToCustomMarker(CurrentCustomDstMarker)
+					elseif IsCustomDstMarkerRef(DstMarker.GetReference())
+						; 커스텀 목적지를 얻지 못했는데(Pip-Boy 마커를 지움, 지원하지 않는 월드스페이스 등)
+						; DstMarker가 아직 이전 커스텀 목적지를 가리키고 있다. 여기서 일반 걷기로 넘어가면
+						; 지워진 마커의 예전 위치로 걸어가 버리므로 출발하지 않는다.
+						; (안내는 GetCustomDstMarker() 안에서 이미 했다.)
+						Debug.Trace("AutoWalk: OnControlUp: no custom destination and last destination was a custom marker. Not starting.", 1)
 					else
 						bContinueWalkingToCustomMarker = false
 						StartWalking()
@@ -307,6 +438,7 @@ event OnControlUp(string _ctl, float _time)
 				else
 					StartWalking()
 				endIf
+				bHotkeyStartBusy = false
 			endif
 		endIf
 	endIf
@@ -329,13 +461,24 @@ bool function IsSpeedAdjustmentBlocked()
 endFunction
 
 event OnControlDown(string _ctl)
+	if _ctl == "MorsAutoWalkHotkey1"
+		; 다른 스크립트 호출(아래 GetReference() 등)로 락이 풀리기 전에 먼저 표시해 둔다.
+		; 부하가 클 때 OnControlUp이 그 사이에 끼어들어 CancelTimer()까지 끝낸 뒤 여기서 타이머를 시작하면,
+		; 짧게 눌렀는데도 타이머가 발동해 목적지 메뉴가 뜬다(A6 연타 테스트 로그).
+		bHotkeyUpSeen = false
+	endif
 	Debug.Trace("AutoWalk: OnControlDown(): key=" + _ctl, 1)
 	if _ctl == "MorsAutoWalkHotkey1"
 		if !DstMarker.GetReference()
 			Debug.Trace("AutoWalk: OnControlDown(): No destination selected, showing menu.", 1)
 			ShowMenu()
 		else
-			StartTimer(HotkeyHoldTime, TimerMenuKeyDown)
+			HotkeyDownRealTime = Utility.GetCurrentRealTime()
+			if bHotkeyUpSeen
+				Debug.Trace("AutoWalk: OnControlDown(): key was already released. Not starting the hold timer.", 1)
+			else
+				StartTimer(HotkeyHoldTime, TimerMenuKeyDown)
+			endif
 		endIf
 	elseIf _ctl == "MorsAutoWalkJitterMarkHotkey"
 		; 디버그용: 사용자가 화면에서 지터를 시각적으로 인지한 순간 누르는 핫키.
@@ -422,9 +565,9 @@ function OnCombatClearWaitResult(int resultCode)
 		; 메뉴가 열린 채로 PrepareForWalking() -> ResetPathing()의 SetPlayerAIDriven(true)가 실행되어
 		; Pip-Boy를 닫을 수 없게 된다. 메뉴가 닫힐 때까지 출발을 미룬다.
 		; (Utility.Wait()는 메뉴 모드에서 시간이 흐르지 않으므로 메뉴가 닫힌 뒤에 반환된다.)
-		if Utility.IsInMenuMode()
+		if IsMenuBlockingStart()
 			Debug.Trace("AutoWalk: OnCombatClearWaitResult(): In menu mode. Waiting for menu to close before starting...", 1)
-			while Utility.IsInMenuMode()
+			while IsMenuBlockingStart()
 				Utility.Wait(0.1)
 			endWhile
 			Debug.Trace("AutoWalk: OnCombatClearWaitResult(): Menu closed. state=" + GetState(), 1)
@@ -434,6 +577,11 @@ function OnCombatClearWaitResult(int resultCode)
 		if IsPlayerInDialogue()
 			Debug.Trace("AutoWalk: OnCombatClearWaitResult(): Player is in dialogue. Not starting.", 1)
 			Debug.Notification("AutoWalk: Can't start walking during a conversation.")
+			return
+		endif
+		; 단축키를 누른 뒤 여기까지 오는 사이에 Pip-Boy 커스텀 마커가 바뀌었으면 새 마커로 목적지를 다시 계산한다.
+		; (마커가 지워졌으면 출발을 취소한다.)
+		if !RevalidateCustomDestination()
 			return
 		endif
 		if DstMarker.GetReference()
@@ -681,8 +829,20 @@ endFunction
 
 event OnTimer(int _timer)
 	if _timer == TimerMenuKeyDown
-		Debug.Trace("AutoWalk: OnTimer: TimerMenuKeyDown triggered, showing menu.", 1)
-		ShowMenu()
+		float heldRealTime = Utility.GetCurrentRealTime() - HotkeyDownRealTime
+		if bHotkeyUpSeen
+			; 키는 이미 뗐는데 타이머가 남아 있었다(OnControlDown/OnControlUp 경합). 길게 누른 것이 아니다.
+			Debug.Trace("AutoWalk: OnTimer: TimerMenuKeyDown fired after key-up. Ignoring.", 1)
+		elseif heldRealTime > HotkeyHoldTime + HOTKEY_TIMER_STALL_MARGIN
+			; 키를 뗀 이벤트가 오지 않았고, 타이머가 실제 시간으로는 한참 늦게 발동했다.
+			; = 누른 직후 메뉴(Pip-Boy 등)가 열려 키 뗌이 먹히고 타이머가 멈춰 있었다.
+			; 길게 누른 것이 아니므로 목적지 메뉴를 띄우지 않고 짧게 누른 것으로 처리한다.
+			Debug.Trace("AutoWalk: OnTimer: TimerMenuKeyDown stalled by a menu (" + heldRealTime + "s, no key-up). Treating as a tap.", 1)
+			OnControlUp("MorsAutoWalkHotkey1", 0.0)
+		else
+			Debug.Trace("AutoWalk: OnTimer: TimerMenuKeyDown triggered, showing menu.", 1)
+			ShowMenu()
+		endif
 	elseif _timer == TimerCheckArrival
 		ObjectReference _dst = CurrentCustomDstMarker
 		if _dst == None
@@ -985,18 +1145,114 @@ ObjectReference Function GetCustomDstMarker()
 	endif
 	UnregisterForCustomEvent(MarkerDBScript, "UpdateCustomDestination")
 	RegisterForCustomEvent(MarkerDBScript, "UpdateCustomDestination")
-	return MarkerDBScript.GetCustomDestinationMarkerAsync() 
+	SUP_F4SE:SUPReferenceInfo pipboyMarker = SUP_F4SE.GetPlayerMapMarkerInfo()
+	ObjectReference marker = MarkerDBScript.GetCustomDestinationMarkerAsync()
+	if marker && pipboyMarker && pipboyMarker.exists
+		CustomMarkerRawX = pipboyMarker.X
+		CustomMarkerRawY = pipboyMarker.Y
+		CustomMarkerSnapX = pipboyMarker.X
+		CustomMarkerSnapY = pipboyMarker.Y
+		bCustomMarkerPosValid = true
+	else
+		bCustomMarkerPosValid = false
+	endif
+	return marker
+EndFunction
+
+; ref가 커스텀 목적지용 마커(MarkerDB의 PlayerMapMarker*)인지.
+bool Function IsCustomDstMarkerRef(ObjectReference ref)
+	if ref == None
+		return false
+	endif
+	return ref == MarkerDBScript.PlayerMapMarkerCommonwealth || ref == MarkerDBScript.PlayerMapMarkerFarHarbor || ref == MarkerDBScript.PlayerMapMarkerNukaWorld
+EndFunction
+
+; (x, y)가 목적지 계산에 쓴 마커 좌표(Raw) 또는 우리가 스냅해 놓은 좌표(Snap)와 같은 자리인지.
+bool Function IsKnownCustomMarkerPos(float x, float y)
+	if SUP_F4SE.GetDistanceBetweenPoints(x, CustomMarkerRawX, y, CustomMarkerRawY, 0, 0) <= CUSTOM_MARKER_MOVE_TOLERANCE
+		return true
+	endif
+	return SUP_F4SE.GetDistanceBetweenPoints(x, CustomMarkerSnapX, y, CustomMarkerSnapY, 0, 0) <= CUSTOM_MARKER_MOVE_TOLERANCE
+EndFunction
+
+; 출발 직전에 호출한다. 목적지가 커스텀 마커일 때, 단축키를 누른 시점 이후로 Pip-Boy 마커가
+; 바뀌었는지 확인해서 바뀌었으면 새 마커로 목적지를 다시 계산한다.
+; 반환값: true = 출발해도 됨, false = 출발 취소(안내는 여기서 한다).
+bool Function RevalidateCustomDestination()
+	if !bCustomMarkerPosValid || CurrentCustomDstMarker == None || DstMarker.GetReference() != CurrentCustomDstMarker
+		return true ; 메뉴에서 고른 목적지 등 커스텀 마커 걷기가 아니다.
+	endif
+	SUP_F4SE:SUPReferenceInfo pipboyMarker = SUP_F4SE.GetPlayerMapMarkerInfo()
+	if !pipboyMarker || !pipboyMarker.exists
+		; 우리 자신의 SetPlayerMapMarker(스냅)가 진행 중인 순간일 수 있으므로 한 번 더 확인한다.
+		Utility.Wait(0.2)
+		pipboyMarker = SUP_F4SE.GetPlayerMapMarkerInfo()
+	endif
+	if !pipboyMarker || !pipboyMarker.exists
+		Debug.Trace("AutoWalk: RevalidateCustomDestination(): custom marker was removed before departure. Not starting.", 1)
+		Debug.Notification("AutoWalk: Custom marker was removed. Walking cancelled.")
+		return false
+	endif
+	if IsKnownCustomMarkerPos(pipboyMarker.X, pipboyMarker.Y)
+		return true
+	endif
+	Debug.Trace("AutoWalk: RevalidateCustomDestination(): custom marker changed before departure: (" + CustomMarkerRawX as Int + ", " + CustomMarkerRawY as Int + ") -> (" + pipboyMarker.X as Int + ", " + pipboyMarker.Y as Int + "). Recalculating destination.", 1)
+	ObjectReference newMarker = GetCustomDstMarker()
+	if newMarker == None
+		Debug.Trace("AutoWalk: RevalidateCustomDestination(): failed to recalculate destination. Not starting.", 1)
+		Debug.Notification("AutoWalk: Custom marker changed. Press the hotkey again to start.")
+		return false
+	endif
+	CurrentCustomDstMarker = newMarker
+	dstName = "Custom Destination"
+	DstMarker.ForceRefTo(newMarker)
+	return true
 EndFunction
   
 Event Mors:AutoWalkMarkerDB.UpdateCustomDestination(AutoWalkMarkerDB akSender, Var[] _args)
 	AutoWalkMarkerDB:CustomDestinationMarkerInfo markerInfo = _args[0] as AutoWalkMarkerDB:CustomDestinationMarkerInfo
+	if markerInfo == None || markerInfo.nearestStaticMarker == None
+		; 보정 도중 마커가 바뀌어 정보가 비워진 경우. None을 그대로 쓰면 목적지가 (0, 0, 0)으로 옮겨진다.
+		Debug.Trace("AutoWalk: UpdateCustomDestination(" + GetState() + " State): empty marker info. Ignoring.", 1)
+		return
+	endif
 	Debug.trace("AutoWalk: UpdateCustomDestination("+ GetState() +" State):" + "(" + markerInfo.nearestStaticMarker.x as Int+ ", " + markerInfo.nearestStaticMarker.y as Int +", " + markerInfo.playerMarkerZ as Int+ ")", 1)
 	UpdateCustomDestination(markerInfo)
 EndEvent
   
 Function UpdateCustomDestination(AutoWalkMarkerDB:CustomDestinationMarkerInfo markerInfo)
 
+	; 이 이벤트가 옮겨 놓을 Pip-Boy 마커 좌표(아래 분기와 같은 규칙).
+	float targetX = markerInfo.playerMarkerX
+	float targetY = markerInfo.playerMarkerY
+	if markerInfo.nearestStaticMarkerDistance <= 3000
+		if markerInfo.nearestStaticMarkerHasFix
+			targetX = markerInfo.nearestStaticMarkerFixX
+			targetY = markerInfo.nearestStaticMarkerFixY
+		else
+			targetX = markerInfo.nearestStaticMarker.x
+			targetY = markerInfo.nearestStaticMarker.y
+		endif
+	endif
+	; 보정(지면 Z 측정 등)은 수 초 걸리므로, 그 사이 유저가 마커를 다른 곳에 새로 찍었을 수 있다.
+	; 현재 마커가 이 이벤트의 원래 좌표도, 스냅 목표 좌표도 아니면 이전 마커에 대한 낡은 이벤트다.
+	; 그대로 처리하면 목적지와 Pip-Boy 마커가 이전 위치로 되돌아가 버리므로 무시한다.
+	SUP_F4SE:SUPReferenceInfo pipboyMarker = SUP_F4SE.GetPlayerMapMarkerInfo()
+	if pipboyMarker && pipboyMarker.exists
+		float dRaw = SUP_F4SE.GetDistanceBetweenPoints(pipboyMarker.X, markerInfo.playerMarkerX, pipboyMarker.Y, markerInfo.playerMarkerY, 0, 0)
+		float dTarget = SUP_F4SE.GetDistanceBetweenPoints(pipboyMarker.X, targetX, pipboyMarker.Y, targetY, 0, 0)
+		if dRaw > CUSTOM_MARKER_MOVE_TOLERANCE && dTarget > CUSTOM_MARKER_MOVE_TOLERANCE
+			Debug.Trace("AutoWalk: UpdateCustomDestination: stale event for a previous marker (" + markerInfo.playerMarkerX as Int + ", " + markerInfo.playerMarkerY as Int + "), current marker=(" + pipboyMarker.X as Int + ", " + pipboyMarker.Y as Int + "). Ignoring.", 1)
+			return
+		endif
+	endif
+	; 아래에서 SetPlayerMapMarker로 마커를 옮기기 전에 기록해 둔다(RevalidateCustomDestination이 변경으로 오인하지 않도록).
+	CustomMarkerSnapX = targetX
+	CustomMarkerSnapY = targetY
+
 	if bWalking
+		; 목적지가 확정됐다. 정지 판정 보류를 끝내고, 여기서부터 경로 탐색 시간을 새로 센다.
+		AWR_JitterMonitor.HoldIdleCheck(0.0)
 		CancelTimer(TimerCheckArrival)
 		ObjectReference _dst = CurrentCustomDstMarker
 		if _dst == None
@@ -1038,8 +1294,10 @@ Function UpdateCustomDestination(AutoWalkMarkerDB:CustomDestinationMarkerInfo ma
 		Debug.Trace("AutoWalk: UpdateCustomDestination: PlayerMarker updated to exact static marker \"" + markerInfo.nearestStaticMarkerName + "\"" + "(" + x as Int+ ", " + y as Int +", " + z as Int+ ")[" + markerInfo.nearestStaticMarker +"]", 1)
 
 		CurrentCustomDstMarker.SetPosition(x, y, z)
-		Debug.Trace("AutoWalk: UpdateCustomDestination: Before SetPlayerMapMarker: " + PlayerRef.GetWorldSpace() + "(" + x + ", " + y +", " + z+ ")", 1)
-		MarkerDBScript.SetPlayerMapMarker(PlayerRef.GetWorldSpace(), x, y, z)
+		; 플레이어가 Diamond City 같은 별도 월드스페이스에 있어도 마커는 원래 찍힌 월드스페이스에 다시 놓아야 한다.
+		WorldSpace markerWS = MarkerDBScript.GetCustomMarkerWorldSpace()
+		Debug.Trace("AutoWalk: UpdateCustomDestination: Before SetPlayerMapMarker: " + markerWS + "(" + x + ", " + y +", " + z+ ")", 1)
+		MarkerDBScript.SetPlayerMapMarker(markerWS, x, y, z)
 		; DstMarker.ForceRefTo(CurrentCustomDstMarker)
 	else
 		if !bOnlyDiscovered || markerInfo.nearestStaticMarker.IsMapMarkerVisible()
@@ -1059,7 +1317,7 @@ Function UpdateCustomDestination(AutoWalkMarkerDB:CustomDestinationMarkerInfo ma
 		;   Debug.Trace("AutoWalk: UpdateCustomDestination: PlayerMarker angle " + "(" + CurrentCustomDstMarker.GetAngleX() as Int+ ", " + CurrentCustomDstMarker.GetAngleY() as Int +", " + CurrentCustomDstMarker.GetAngleZ() as Int+ ")", 1)
 		; endif
 
-		MarkerDBScript.SetPlayerMapMarker(PlayerRef.GetWorldSpace(), markerInfo.playerMarkerX,  markerInfo.playerMarkerY, markerInfo.playerMarkerZ)
+		MarkerDBScript.SetPlayerMapMarker(MarkerDBScript.GetCustomMarkerWorldSpace(), markerInfo.playerMarkerX,  markerInfo.playerMarkerY, markerInfo.playerMarkerZ)
 		; DstMarker.ForceRefTo(CurrentCustomDstMarker)
 	endif
 
