@@ -346,6 +346,75 @@ bool Function IsWalkingToCustomMarker()
 	return CurrentCustomDstMarker != None && DstMarker.GetReference() == CurrentCustomDstMarker
 EndFunction
 
+; 걷는 도중 문이 없는 게이트(Autoload Door)가 앞에 있을 때 AWR_JitterMonitor가 부른다(CallFunctionNoWait).
+; 걷기를 멈추고(GATEPASS) 플레이어로서 게이트를 넘은 뒤 다시 출발한다.
+; 어느 경로로 끝나든 AWR_JitterMonitor.OnGatePassDone()을 불러 모니터의 샘플링을 다시 열어 줘야 한다.
+ObjectReference PendingGateRef = None
+float fGatePlaceTimeout = 2.0 const     ; 게이트 자리에 옮겨 놓은 뒤 넘어가기를 기다리는 시간(실측 0.2초)
+float fGatePassTimeout = 15.0 const     ; Activate한 뒤 넘어가기를 기다리는 시간
+Function PassGateWhileWalking(ObjectReference gateRef)
+	if gateRef == None || GetState() != "WALKING"
+		Debug.Trace("AutoWalk: PassGateWhileWalking(): ignored. gate=" + gateRef + ", state=" + GetState(), 1)
+		AWR_JitterMonitor.OnGatePassDone(false)
+		return
+	endif
+	if AWR_JitterMonitor.iFootstepCheckPhase > 0
+		; 재시작은 발자국 진단 결과를 오염시키므로 진단을 먼저 중단한다(마커 변경 때와 같은 처리).
+		Debug.Notification("AutoWalk: Footstep check postponed.")
+		AWR_JitterMonitor.AbortFootstepCheck(false)
+	endif
+	; 진단 중단 사이에 걷기가 멈췄을 수 있으므로 한 번 더 확인한다.
+	if GetState() != "WALKING"
+		AWR_JitterMonitor.OnGatePassDone(false)
+		return
+	endif
+	PendingGateRef = gateRef
+	CancelTimer(TimerCheckArrival)
+	BeginNewWalkGeneration()
+	GoToState("GATEPASS")
+EndFunction
+
+; GATEPASS에서 Scene이 완전히 멈춘 뒤에 부른다.
+Function DoGatePass()
+	ObjectReference gateRef = PendingGateRef
+	PendingGateRef = None
+	ReleasePlayer()
+	Cell fromCell = PlayerRef.GetParentCell()
+	float startTime = Utility.GetCurrentRealTime()
+	string how = "none"
+	float waited = 0.0
+	if gateRef != None && GetState() == "GATEPASS"
+		; 게이트 자리에 옮겨 놓으면 엔진이 평소처럼(플레이어가 걸어 들어갔을 때처럼) 게이트를 작동시킨다.
+		how = "place"
+		PlayerRef.MoveTo(gateRef)
+		while PlayerRef.GetParentCell() == fromCell && waited < fGatePlaceTimeout && GetState() == "GATEPASS"
+			Utility.Wait(0.2)
+			waited += 0.2
+		endWhile
+		if PlayerRef.GetParentCell() == fromCell && GetState() == "GATEPASS"
+			Debug.Trace("AutoWalk: DoGatePass(): placing the player on the gate did not trigger it. Activating it.", 1)
+			how = "activate"
+			gateRef.Activate(PlayerRef)
+			waited = 0.0
+			while PlayerRef.GetParentCell() == fromCell && waited < fGatePassTimeout && GetState() == "GATEPASS"
+				Utility.Wait(0.2)
+				waited += 0.2
+			endWhile
+		endif
+	endif
+	bool passed = PlayerRef.GetParentCell() != fromCell
+	Debug.Trace("AutoWalk: DoGatePass(): how=" + how + ", passed=" + passed + ", realTime=" + (Utility.GetCurrentRealTime() - startTime) + "s, cell=" + PlayerRef.GetParentCell() + ", Is3DLoaded=" + PlayerRef.Is3DLoaded() + ", state=" + GetState(), 1)
+	AWR_JitterMonitor.OnGatePassDone(passed)
+	; 메뉴가 열린 채로 다시 출발하면 SetPlayerAIDriven(true)가 걸려 그 메뉴를 닫을 수 없게 된다.
+	while IsMenuBlockingStart()
+		Utility.Wait(0.1)
+	endWhile
+	; 기다리는 사이 사용자가 걷기를 멈췄으면(STOPPING/STOPPED) 다시 출발하지 않는다.
+	if GetState() == "GATEPASS"
+		GoToState("STARTING")
+	endif
+EndFunction
+
 ; 걷는 도중 Pip-Boy 커스텀 마커가 바뀌었을 때 새 마커로 목적지를 다시 계산하고 Scene을 재시작한다.
 ; 목적지 마커가 멀리 옮겨지므로 Travel 패키지가 경로를 새로 잡도록 속도 변경 때처럼 RESTARTING을 거친다.
 Function RetargetCustomDestinationWhileWalking()
@@ -867,6 +936,10 @@ event OnTimer(int _timer)
 		if _dst
 			dist = SUP_F4SE.GetDistanceBetweenPoints(_dst.X, PlayerRef.x, _dst.Y, PlayerRef.y, 0, 0 )
 		endIf
+		if NearArrival == 1 && !MarkerDBScript.IsCurrentDestinationInPlayerSpace()
+			; 로컬 목적지가 아직 다른 공간(문/게이트 너머)에 있다. 좌표끼리 잰 거리는 의미가 없으므로 도착 판정을 하지 않는다.
+			dist = 9999.0
+		endif
 		Debug.Trace("AutoWalk: OnTimer: early stop timer: dist=" + dist +", bWalking=" + bWalking, 1)
 		; 커스텀 마커 목적지가 플레이어 로드 셀 범위(약 2셀 이내)에 들어오면
 		; RayCast로 정확한 지상 Z를 재측정해 목적지 Z를 보정한다.
@@ -993,6 +1066,32 @@ state RESTARTING
 		Debug.trace("AutoWalk: SceneStopped(RESTARTING)", 1)
 		ReleasePlayer()
 		GoToState("STARTING")
+	endEvent
+endState
+
+;/ ----- GATEPASS ------------------------------------------------------------------------------------------------ GATEPASS ----- /;
+; 문이 없는 게이트(Autoload Door)를 넘는 동안의 상태. RESTARTING처럼 Scene을 멈췄다가 STARTING으로 돌아가는데,
+; 그 사이에 평범한 플레이어로서 게이트를 넘는다. (AWR_JitterMonitor._PassAutoloadDoor()의 주석 참조.)
+state GATEPASS
+	event OnBeginState(string _oldState)
+		Debug.trace("AutoWalk: OnBeginState(GATEPASS): IsPlaying=" + MorsAW_Scene.IsPlaying() + ", gate=" + PendingGateRef, 1)
+		if MorsAW_Scene.IsPlaying()
+			MorsAW_Scene.Stop()
+		else
+			DoGatePass()
+		endIf
+	endEvent
+	event scene.OnEnd(scene _scene)
+		Debug.trace("AutoWalk: scene.OnEnd(GATEPASS)", 1)
+		SendSceneStoppedEvent()
+	endEvent
+	event Mors:AutoWalk.SceneStopped(Mors:AutoWalk _sender, Var[] _args)
+		if IsStaleGeneration(_args)
+			Debug.trace("AutoWalk: SceneStopped(GATEPASS): Ignoring stale event.", 1)
+			return
+		endIf
+		Debug.trace("AutoWalk: SceneStopped(GATEPASS)", 1)
+		DoGatePass()
 	endEvent
 endState
 

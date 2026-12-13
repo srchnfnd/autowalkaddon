@@ -169,6 +169,79 @@ float fRestore3rdMaxWait = 8.0 const
 ; 모니터가 돌지 않는 등의 경우를 위한 절대 상한은 fRestore3rdHardLimit초(타이머).
 float fRestore3rdActiveTime = 0.0
 float fRestore3rdHardLimit = 30.0 const
+; ----- Load Door(Teleport Door) 앞에서 미리 1인칭으로 전환 -----
+; 3인칭에서는 AI 구동 중인 플레이어가 Load Door를 열어도 Teleport가 일어나지 않는다(1인칭에서는 된다).
+; 예전에는 문 앞에 서 버린 것을 지터 감지가 잡아 1인칭 전환 + ResetPathing을 해 주기를 기다렸다(최소 4.8초, 엇박자 가능).
+; 이제는 주변의 Load Door 위치를 미리 모아 두고, 문으로 다가가는 것이 보이면 문을 열기 전에 1인칭으로 바꾼다.
+; 문에서 멀어지면 기존 3인칭 복귀 로직(_Request3rdPersonRestore)이 되돌린다.
+; 2026-12-13 로그: FindAllReferencesWithFormType()은 거리 인자와 무관하게 다른 셀/월드스페이스의 문까지
+; 440~518개를 돌려준다(실내에서도 518개). 그래서 플레이어와 같은 공간에 있고 반경 안인 것만 직접 걸러 담는다.
+; 같은 날 두 번째 로그: 반경 2000에서 문 142~450개, 스캔 한 번에 10~32초. 문마다 GetTeleportCell()을 불렀는데
+; Teleport 문이 아니면 "is not a teleport door" 오류를 로그에 남겨(스캔당 100개 이상) 더 느려졌다.
+; 그래서 (1) 반경을 줄이고 (2) 같은 공간인지부터 확인해 대부분을 한 번의 호출로 걸러내고
+; (3) GetTeleportCell() 대신 오류를 남기지 않는 GardenOfEden3.GetLoadDoorData()만 쓴다.
+float fDoorScanRadius = 1200.0 const   ; 이 반경 안의 문을 모은다
+float fDoorRescanMove = 500.0 const    ; 마지막 스캔 위치에서 이만큼 움직이면 다시 모은다
+float fDoorAheadDistance = 500.0 const ; 진행 방향 앞쪽 이 거리 안에 문이 있고
+float fDoorAheadLateral = 150.0 const  ; 진행 직선에서 옆으로 이 거리 안이면 "문으로 가는 중"으로 본다
+float fDoorCloseDistance = 180.0 const ; 방향과 무관하게 이 거리 안이면 문 앞으로 본다
+float fDoorMaxZDiff = 200.0 const      ; 다른 층의 문은 무시
+float fDoorScanTimeout = 120.0 const   ; 스캔이 끝나지 않은 채 이 시간이 지나면 다시 시작할 수 있다
+float[] fDoorX
+float[] fDoorY
+float[] fDoorZ
+int iDoorCount = 0
+bool bDoorScanValid = false
+bool bDoorScanRunning = false
+float fDoorScanStartTime = 0.0
+float fDoorScanX = 0.0
+float fDoorScanY = 0.0
+bool bDoorPrevValid = false
+float fDoorPrevX = 0.0
+float fDoorPrevY = 0.0
+bool bNearLoadDoor = false
+; 문 바로 앞(fDoorCloseDistance 안)에서 이 시간 넘게 서 있으면 지터 감지를 기다리지 않고 바로 리셋(1인칭 + ResetPathing)한다.
+; 2026-12-13 로그(07:39:26): 문 65 유닛 앞에서야 1인칭이 됐는데(스캔이 막 끝남) 문이 열리지 않아 24초를 서 있다가
+; 지터 감지의 리셋 5초 뒤에 통과했다. 문 여는 동작이 약 3초이므로 그보다 길게 잡는다.
+float fDoorStallTime = 4.0 const
+; ----- 문이 없는 게이트(Autoload Door) 통과 뒤 플레이어가 안 보이는 문제 (실험 2026-12-13) -----
+; Diamond City Gate, Vault 81/88 Gate 등을 AI 구동 상태로 통과하면 플레이어 몸/그림자/Pip-Boy가 모두 사라지고,
+; 세이브를 다시 불러와야만 돌아온다. 사후 복구(alpha, 카메라, 3D 갱신, enable, scale 등)는 전부 효과가 없었다
+; (Mors/teleport_gate_investigation.md). 그래서 복구 대신 예방을 시도한다:
+; 이런 게이트는 베이스가 "Automatic Door" 플래그의 AutoloadDoor 계열(아래 3종)이다. 게이트로 들어가는 것이 보이면
+; 엔진이 NPC 방식으로 통과시키기 전에 걷기를 멈추고 평범한 플레이어로서 게이트를 넘은 뒤 다시 출발한다
+; (_PassAutoloadDoor()와 AutoWalk의 GATEPASS 상태 참조).
+; AI 구동 중에는 조작할 때보다 훨씬 일찍(게이트에서 먼 곳에서) 캐릭터가 사라진다(사용자 관찰). 엔진의 NPC식 통과가
+; 문에 닿기 전에 시작된다는 뜻이다. 2026-12-13 로그(08:19:00, 08:20:51): 반경 1200 스캔에 게이트가 처음 잡힌
+; 바로 그 순간에 이미 엔진의 통과가 시작돼 손쓸 틈이 없었다. 그래서 게이트는 일반 문과 따로, 베이스 폼으로 넓게
+; (fGateScanRadius) 찾아 두고 멀리서(fAutoDoorDistance) 미리 통과시킨다.
+; 멀리서 작동시키므로 엉뚱한 게이트를 지나가지 않게, 목적지가 플레이어와 다른 공간에 있을 때만 한다.
+float fGateScanRadius = 4000.0 const
+; 엔진의 NPC식 통과는 게이트 약 800~900 유닛 앞에서 시작된다(실패 로그의 마지막 위치 기준). 샘플 한 번에
+; 최대 270 유닛쯤 움직이므로 1000으로는 한 샘플 차이로 놓친다(21:00:12 로그: 발동 전에 엔진이 먼저 통과시킴).
+float fAutoDoorDistance = 1500.0 const  ; 이 거리 안의 Autoload Door로 다가가고 있으면 직접 통과
+float[] fGateX
+float[] fGateY
+ObjectReference[] GateRefs
+int iGateCount = 0
+bool bDstInOtherSpace = false
+float fGatePrevDist = -1.0
+float fAutoDoorGuardDistance = 300.0 const ; 통과 직후에는 도착 지점에서 이만큼 벗어날 때까지 다시 통과시키지 않는다(등 뒤의 짝 문으로 되돌아가지 않게)
+; 2026-12-13 실험(08:54:51): AI 구동 플래그만 끄면 플레이어는 그 자리에 멈춰 선다. 게이트에 닿게 하거나
+; (게이트 자리로 옮겨 놓으면 0.2초 안에 넘어간다) Activate해야 넘어간다.
+ObjectReference PendingAutoDoor = None
+bool bGatePassInProgress = false        ; AutoWalk의 GATEPASS가 게이트를 넘기는 중. 그동안 샘플링(지터 판정/ResetPathing)을 쉰다.
+float fGatePassStartTime = 0.0
+float fGatePassMaxTime = 60.0 const     ; OnGatePassDone()이 끝내 오지 않을 때 샘플링을 다시 여는 시간
+bool bAutoDoorGuard = false
+float fAutoDoorGuardX = 0.0
+float fAutoDoorGuardY = 0.0
+bool bAutoDoorBasesLoaded = false
+Form AutoDoorBase1 = None
+Form AutoDoorBase2 = None
+Form AutoDoorBase3 = None
+float fDoorIdleStartTime = -1.0
+bool bDoorStallDetected = false
 ; 이동평균을 구하기 위한 샘플 개수. 타이머는 0.4초지만 매 틱마다 네이티브 호출 대기가 더해져
 ; 실제 샘플 간격은 약 0.65초다. (0.65초 * 12 = 약 8초)
 int iSampleHistorySize = 12 const
@@ -670,6 +743,12 @@ Function CleanupAfterWalking()
 EndFunction
 
 Function StartMonitoring()
+	; 문 근처 판정은 걷기마다 새로 시작한다(모아 둔 문 좌표는 위치가 맞으면 그대로 쓴다).
+	bDoorPrevValid = false
+	bNearLoadDoor = false
+	fDoorIdleStartTime = -1.0
+	bDoorStallDetected = false
+	PendingAutoDoor = None
 	ResetPositionHistory()
 	ResetFootstepCounters()
 	fMonitorStartTime = lastSampleTime
@@ -921,8 +1000,31 @@ MonitorResult Function ExecuteSample(int walkSpeed, bool bIsSneaking, bool bIsRu
 		iLastCheckedWalkSpeed = walkSpeed
 	endif
 
+	if bGatePassInProgress
+		; AutoWalk가 걷기를 멈추고 게이트를 넘기는 중이다. 서 있는 것을 막힌 것으로 보고 ResetPathing을 걸면 안 된다.
+		if Utility.GetCurrentRealTime() - fGatePassStartTime < fGatePassMaxTime
+			return result
+		endif
+		Debug.Trace("AutoWalk: [DOOR] Gate pass did not report back in " + fGatePassMaxTime + "s. Resuming sampling.", 1)
+		bGatePassInProgress = false
+		ResetPositionHistory()
+		ResetFootstepCounters()
+	endif
+
 	sTickStamp = _Stamp()
 	MonitorData currentSample = CollectSample()
+	; Load Door로 다가가는 중이면 1인칭으로 바꾸고, 문 근처에 있는 동안은 3인칭 복귀를 미룬다.
+	_UpdateLoadDoorProximity()
+	if PendingAutoDoor != None
+		_PassAutoloadDoor()
+		return result
+	endif
+	if bDoorStallDetected
+		; 문 앞에서 서 버렸다. 지터 감지와 같은 복구(1인칭 + ResetPathing, 재시도 횟수 관리)를 바로 태운다.
+		bDoorStallDetected = false
+		result.resultCode = EXECUTE_SAMPLE_RESULT_JITTER_DETECTED
+		return result
+	endif
 	if currentSample != None
 		; 매 틱 원시 샘플 1줄. [JITTER] 라인은 이동평균이라 원래 값을 되살릴 수 없어서, 조기/단일 샘플 판정 규칙을
 		; 정상 주행 데이터로 검증하려면 이 로그가 필요하다. 이동평균은 분석 시 이 값들로 다시 계산할 수 있다.
@@ -941,7 +1043,7 @@ MonitorResult Function ExecuteSample(int walkSpeed, bool bIsSneaking, bool bIsRu
 					" phase=" + iFootstepCheckPhase, 1)
 	endif
 	; 1인칭 전환 뒤 3인칭 복귀 대기 중이면, 정상 속도로 움직이는 샘플이 연속으로 나왔을 때 복귀한다.
-	if bRestore3rdPending && currentSample != None
+	if bRestore3rdPending && currentSample != None && !bNearLoadDoor
 		if fLastSampleDeltaTime < fMinSampleTimeForSpeed
 			; 너무 짧은 샘플은 속도를 믿을 수 없으므로 세지도 지우지도 않는다.
 		elseif currentSample.speed >= _GetRestore3rdExpectedSpeed(walkSpeed, bIsSneaking) * fRestore3rdSpeedRatio
@@ -2007,6 +2109,303 @@ bool Function TryStopForCombat()
 		return true
 	endif
 	return false
+EndFunction
+
+; 주변의 Load Door 위치를 모은다. 문 하나마다 네이티브 호출이 몇 번씩 들어가 수 초가 걸릴 수 있으므로
+; 샘플링 타이머를 막지 않게 CallFunctionNoWait로 따로 돌린다.
+Function _ScanLoadDoors()
+	float cx = PlayerRef.X
+	float cy = PlayerRef.Y
+	Cell playerCell = PlayerRef.GetParentCell()
+	WorldSpace playerWS = PlayerRef.GetWorldSpace()
+	bool interior = PlayerRef.IsInInterior()
+	string[] types = new string[1]
+	types[0] = "DOOR"
+	ObjectReference[] refs = GardenOfEden2.FindAllReferencesWithFormType(types, PlayerRef, fDoorScanRadius)
+	float[] tx = new float[64]
+	float[] ty = new float[64]
+	float[] tz = new float[64]
+	int n = 0
+	int total = 0
+	int sameSpaceCount = 0
+	if refs != None
+		total = refs.Length
+		int i = 0
+		; 걷기가 끝나면 남은 문은 볼 필요가 없다.
+		while i < total && n < 64 && bIsPreparedForWalking
+			ObjectReference d = refs[i]
+			if d != None
+				; 좌표만 우연히 가까운 다른 공간의 문(대부분)을 먼저 뺀다.
+				bool sameSpace = false
+				if interior
+					sameSpace = d.GetParentCell() == playerCell
+				else
+					sameSpace = d.GetWorldSpace() == playerWS
+				endif
+				if sameSpace
+					sameSpaceCount += 1
+					if _IsLoadDoor(d)
+						tx[n] = d.X
+						ty[n] = d.Y
+						tz[n] = d.Z
+						n += 1
+					endif
+				endif
+			endif
+			i += 1
+		endWhile
+	endif
+	fDoorX = tx
+	fDoorY = ty
+	fDoorZ = tz
+	iDoorCount = n
+	fDoorScanX = cx
+	fDoorScanY = cy
+	bDoorScanValid = true
+	if bIsPreparedForWalking
+		_ScanGates(cx, cy, playerCell, playerWS, interior)
+	endif
+	bDoorScanRunning = false
+	Debug.Trace("AutoWalk: [DOOR] Scan done at (" + cx as int + ", " + cy as int + "): doors=" + total + ", sameSpace=" + sameSpaceCount + ", loadDoors=" + n + ", took=" + (Utility.GetCurrentRealTime() - fDoorScanStartTime) + "s", 1)
+EndFunction
+
+; 주변의 Autoload Door(문 없는 게이트)를 베이스 폼으로 찾는다. _ScanLoadDoors()의 끝에서 이어서 돈다.
+Function _ScanGates(float cx, float cy, Cell playerCell, WorldSpace playerWS, bool interior)
+	if !bAutoDoorBasesLoaded || AutoDoorBase1 == None
+		_LoadAutoDoorBases()
+	endif
+	Form[] bases = new Form[3]
+	bases[0] = AutoDoorBase1
+	bases[1] = AutoDoorBase2
+	bases[2] = AutoDoorBase3
+	ObjectReference[] refs = GardenOfEden2.FindAllReferencesByArray(bases, PlayerRef, fGateScanRadius)
+	float[] gx = new float[8]
+	float[] gy = new float[8]
+	ObjectReference[] gr = new ObjectReference[8]
+	int n = 0
+	int total = 0
+	if refs != None
+		total = refs.Length
+		int i = 0
+		while i < total && n < 8 && bIsPreparedForWalking
+			ObjectReference d = refs[i]
+			if d != None
+				bool sameSpace = false
+				if interior
+					sameSpace = d.GetParentCell() == playerCell
+				else
+					sameSpace = d.GetWorldSpace() == playerWS
+				endif
+				if sameSpace
+					gx[n] = d.X
+					gy[n] = d.Y
+					gr[n] = d
+					Debug.Trace("AutoWalk: [DOOR] Gate " + d + " at (" + gx[n] as int + ", " + gy[n] as int + ", " + d.Z as int + ")", 1)
+					n += 1
+				endif
+			endif
+			i += 1
+		endWhile
+	endif
+	; 목적지가 다른 공간(다른 월드스페이스/실내)에 있을 때만 게이트를 지나갈 이유가 있다.
+	bool other = false
+	ObjectReference dst = AutoWalkScript.DstMarker.GetReference()
+	if dst != None
+		if dst.IsInInterior() || interior
+			other = dst.GetParentCell() != playerCell
+		else
+			other = dst.GetWorldSpace() != playerWS
+		endif
+	endif
+	fGateX = gx
+	fGateY = gy
+	GateRefs = gr
+	iGateCount = n
+	bDstInOtherSpace = other
+	; fGatePrevDist는 지우지 않는다. 스캔은 500 유닛마다 다시 도는데, 그때마다 지우면 스캔 직후 샘플에서는
+	; "거리가 줄고 있는지"를 알 수 없어 발동이 한 샘플 늦어진다. (공간이 바뀔 때는 다른 곳에서 지운다.)
+	Debug.Trace("AutoWalk: [DOOR] Gate scan: found=" + total + ", sameSpace=" + n + ", dstInOtherSpace=" + other, 1)
+EndFunction
+
+bool Function _IsLoadDoor(ObjectReference akDoor)
+	GardenOfEden3:LoadDoorData ld = GardenOfEden3.GetLoadDoorData(akDoor)
+	return ld != None && (ld.destinationdoor != None || ld.transitioninterior != None)
+EndFunction
+
+; Autoload Door(문 없는 게이트)를 플레이어로서 직접 통과한다. ExecuteSample()에서 호출.
+Function _PassAutoloadDoor()
+	ObjectReference gateRef = PendingAutoDoor
+	PendingAutoDoor = None
+	if gateRef == None || !bIsPreparedForWalking
+		return
+	endif
+	; 걷기를 완전히 멈추고(Scene 정지, ReleasePlayer) 평범한 플레이어로 게이트를 넘은 다음 다시 출발한다.
+	; 실제 통과는 AutoWalk의 GATEPASS 상태가 한다.
+	; 참고(2026-12-13): 처음에는 Scene을 둔 채 AI 구동만 껐다 켜며 넘었다(Activate, 게이트 자리에 놓기 모두 통과는 됐다).
+	; 그 무렵 "게이트를 넘은 세션에서 다음에 Diamond City를 불러오면 크래시"가 나서 이 방식으로 바꿨는데, 크래시의 진짜
+	; 원인은 게이트가 아니라 AutoWalkMarkerDB.GetGroundZ()의 PreloadExteriorCell()이었다. 그러니 예전 방식이
+	; 위험하다는 근거는 없다. 지금 방식을 둔 것은 속도 변경 때의 재시작(RESTARTING)과 구조가 같아 상태가 단순하고,
+	; 게임에서 확인된 것이 이 방식이기 때문이다.
+	Debug.Trace("AutoWalk: [DOOR] " + sTickStamp + " Autoload door ahead: " + gateRef + ". Stopping the walk to pass it as the player.", 1)
+	bGatePassInProgress = true
+	fGatePassStartTime = Utility.GetCurrentRealTime()
+	Var[] args = new Var[1]
+	args[0] = gateRef
+	; AutoWalk가 이 스크립트를 다시 부르므로(서로 기다리다 멈추지 않게) 기다리지 않고 부른다.
+	AutoWalkScript.CallFunctionNoWait("PassGateWhileWalking", args)
+EndFunction
+
+; AutoWalk의 GATEPASS가 끝났을 때(통과했든 못 했든) 부른다.
+Function OnGatePassDone(bool passed)
+	Debug.Trace("AutoWalk: [DOOR] OnGatePassDone(): passed=" + passed + ", cell=" + PlayerRef.GetParentCell() + ", realTime=" + (Utility.GetCurrentRealTime() - fGatePassStartTime) + "s", 1)
+	; 모아 둔 문은 이전 공간의 것이다. 도착 지점 바로 뒤의 짝 문으로 되돌아가지 않게 잠시 막는다.
+	; (통과하지 못했을 때도 같은 게이트로 곧바로 다시 시도하지 않게 막는다.)
+	iDoorCount = 0
+	iGateCount = 0
+	fGatePrevDist = -1.0
+	bDoorScanValid = false
+	bDoorPrevValid = false
+	bNearLoadDoor = false
+	bAutoDoorGuard = true
+	fAutoDoorGuardX = PlayerRef.X
+	fAutoDoorGuardY = PlayerRef.Y
+	ResetPositionHistory()
+	ResetFootstepCounters()
+	HoldIdleCheck(10.0)
+	bGatePassInProgress = false
+EndFunction
+
+Function _LoadAutoDoorBases()
+	bAutoDoorBasesLoaded = true
+	AutoDoorBase1 = Game.GetFormFromFile(0x0001ED77, "Fallout4.esm")  ; AutoloadDoor
+	AutoDoorBase2 = Game.GetFormFromFile(0x0007ECFC, "Fallout4.esm")  ; AutoloadDoorNoText
+	if Game.IsPluginInstalled("DLCCoast.esm")
+		AutoDoorBase3 = Game.GetFormFromFile(0x0005707E, "DLCCoast.esm") ; DLC03_AutoloadDoorMinUse
+	endif
+EndFunction
+
+; ExecuteSample()에서 샘플마다 호출. 모아 둔 문 좌표와 방금 샘플의 플레이어 위치(lastPosition*)만으로 계산한다.
+Function _UpdateLoadDoorProximity()
+	float px = lastPositionX
+	float py = lastPositionY
+	float pz = lastPositionZ
+
+	; 스캔 위치에서 멀어졌으면(문/게이트로 순간이동한 경우 포함) 다시 모은다.
+	float sdx = px - fDoorScanX
+	float sdy = py - fDoorScanY
+	float scanDist = Math.sqrt(sdx * sdx + sdy * sdy)
+	if bDoorScanValid && scanDist > fDoorScanRadius
+		; 모아 둔 좌표는 이제 다른 곳의 것이다.
+		bDoorScanValid = false
+		iDoorCount = 0
+		iGateCount = 0
+		fGatePrevDist = -1.0
+	endif
+	if !bDoorScanValid || scanDist > fDoorRescanMove
+		float now = Utility.GetCurrentRealTime()
+		float running = now - fDoorScanStartTime
+		if bIsPreparedForWalking && (!bDoorScanRunning || running < 0.0 || running > fDoorScanTimeout)
+			bDoorScanRunning = true
+			fDoorScanStartTime = now
+			CallFunctionNoWait("_ScanLoadDoors", new Var[0])
+		endif
+	endif
+
+	if bAutoDoorGuard
+		float gdx = px - fAutoDoorGuardX
+		float gdy = py - fAutoDoorGuardY
+		if gdx * gdx + gdy * gdy > fAutoDoorGuardDistance * fAutoDoorGuardDistance
+			bAutoDoorGuard = false
+		endif
+	endif
+
+	float mvx = 0.0
+	float mvy = 0.0
+	float mlen = 0.0
+	bool bDoorPrevWasValid = bDoorPrevValid
+	if bDoorPrevValid
+		mvx = px - fDoorPrevX
+		mvy = py - fDoorPrevY
+		mlen = Math.sqrt(mvx * mvx + mvy * mvy)
+	endif
+	fDoorPrevX = px
+	fDoorPrevY = py
+	bDoorPrevValid = true
+
+	; 게이트(Autoload Door): 가장 가까운 게이트까지의 거리가 줄어들고 있고 fAutoDoorDistance 안이면 직접 통과시킨다.
+	if iGateCount > 0 && bDstInOtherSpace && !bAutoDoorGuard && PendingAutoDoor == None
+		float gateDist = -1.0
+		int gateIdx = -1
+		int g = 0
+		while g < iGateCount
+			float gdx2 = fGateX[g] - px
+			float gdy2 = fGateY[g] - py
+			float gd = Math.sqrt(gdx2 * gdx2 + gdy2 * gdy2)
+			if gateIdx < 0 || gd < gateDist
+				gateDist = gd
+				gateIdx = g
+			endif
+			g += 1
+		endWhile
+		if gateDist < fAutoDoorDistance && fGatePrevDist >= 0.0 && gateDist < fGatePrevDist - 5.0
+			Debug.Trace("AutoWalk: [DOOR] " + sTickStamp + " Approaching a gate: dist=" + gateDist + " (prev=" + fGatePrevDist + ")", 1)
+			PendingAutoDoor = GateRefs[gateIdx]
+		endif
+		fGatePrevDist = gateDist
+	endif
+
+	bool near = false
+	bool closeToDoor = false
+	bool moving = !bDoorPrevWasValid || mlen > 5.0
+	float nearDist = 0.0
+	int i = 0
+	while i < iDoorCount && !near
+		float dz = fDoorZ[i] - pz
+		if dz < fDoorMaxZDiff && dz > -fDoorMaxZDiff
+			float dx = fDoorX[i] - px
+			float dy = fDoorY[i] - py
+			float d = Math.sqrt(dx * dx + dy * dy)
+			if d < fDoorCloseDistance
+				near = true
+				closeToDoor = true
+			elseif d < fDoorAheadDistance && mlen > 5.0 && mlen < fDoorAheadDistance
+				float along = (dx * mvx + dy * mvy) / mlen
+				if along > 0.0 && Math.Abs(dx * mvy - dy * mvx) / mlen < fDoorAheadLateral
+					near = true
+				endif
+			endif
+			nearDist = d
+		endif
+		i += 1
+	endWhile
+
+	if near
+		if GardenOfEden.Is3rdPersonVisible()
+			Debug.Trace("AutoWalk: [DOOR] " + sTickStamp + " Approaching a load door (dist=" + nearDist + "). Forcing 1st person.", 1)
+			Game.ForceFirstPerson()
+			_Request3rdPersonRestore()
+		elseif bRestore3rdPending
+			; 문 근처에 있는 동안은 3인칭 복귀를 미룬다(절대 상한 타이머도 다시 건다).
+			_Request3rdPersonRestore()
+		endif
+	elseif bNearLoadDoor
+		Debug.Trace("AutoWalk: [DOOR] " + sTickStamp + " Left the load door area. restorePending=" + bRestore3rdPending, 1)
+	endif
+	bNearLoadDoor = near
+
+	; 문 바로 앞에서 움직이지 않고 서 있는 시간을 잰다.
+	if closeToDoor && !moving
+		float now = Utility.GetCurrentRealTime()
+		if fDoorIdleStartTime < 0.0 || now < fDoorIdleStartTime
+			fDoorIdleStartTime = now
+		elseif now - fDoorIdleStartTime >= fDoorStallTime
+			Debug.Trace("AutoWalk: [DOOR] " + sTickStamp + " Standing at a load door for " + (now - fDoorIdleStartTime) + "s (dist=" + nearDist + "). Requesting pathing reset.", 1)
+			fDoorIdleStartTime = -1.0
+			bDoorStallDetected = true
+		endif
+	else
+		fDoorIdleStartTime = -1.0
+	endif
 EndFunction
 
 function ResetPathing(bool force1stPerson = false, bool withIdle = false)

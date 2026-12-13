@@ -179,6 +179,17 @@ bool isCompleteBuildingScheduled = false
 WorldSpace lastPlayerWorldSpace = None
 ; PlayerMapMarkerLocal이 비어 있을 때 런타임에 만든 목적지 마커 (GetLocalCustomDstMarker)
 ObjectReference localDstMarkerRef = None
+; 로컬 목적지 마커를 마지막으로 놓은 자리와 공간("핀").
+; 로컬 마커는 플레이어가 그 공간 안에 있을 때만 옮겨 놓을 수 있다(플레이어가 앵커). 그래서 Diamond City 안에 마커를
+; 찍고 밖으로 나오면 "Unsupported worldspace"로 출발하지 못했다(2026-12-13). 마커를 찍는 순간에는 플레이어가 그 공간에
+; 있으므로, 그때 목적지 마커를 미리 옮겨 놓고 자리를 기억해 두면 나중에 다른 공간에서도 그대로 목적지로 쓸 수 있다.
+bool localPinValid = false
+float localPinX = 0.0
+float localPinY = 0.0
+float localPinZ = 0.0
+Cell localPinCell = None           ; 실내에 놓았으면 그 셀
+WorldSpace localPinWorldSpace = None ; 실외에 놓았으면 그 월드스페이스
+float LOCAL_PIN_TOLERANCE = 50.0 const
 CustomDestinationMarkerInfo currentDestinationMarkerInfo = None
 
 ; ----- 지면 Z 측정 실패 표시값 -----
@@ -283,6 +294,18 @@ Function OnPlayerMapMarkerStateChange(bool wasAdded, WorldSpace currentWorldSpac
   Debug.Trace("AutoWalk: OnPlayerMapMarkerStateChange: added=" + wasAdded + ", (" + posX + ", " + posY + "," + posZ + "), markerWS=" + WorldSpaceToString(currentWorldSpace) + ", playerWS=" + WorldSpaceToString(Game.GetPlayer().GetWorldSpace()), 1)
   Debug.Trace("AutoWalk: OnPlayerMapMarkerStateChange: Clearing currentDestinationMarkerInfo...", 1)
   currentDestinationMarkerInfo = None
+  ; 로컬 마커(실내 / 마커 DB가 없는 월드스페이스)를 찍었으면, 플레이어가 그 공간에 있는 지금 목적지 마커를 옮겨 놓는다.
+  ; (마커가 지워지거나 다른 종류로 바뀐 경우는 따로 지우지 않는다. 핀은 쓸 때 현재 마커 좌표와 대조한다.)
+  if wasAdded
+    SUP_F4SE:SUPReferenceInfo mi = SUP_F4SE.GetPlayerMapMarkerInfo()
+    if IsLocalCustomMarker(mi)
+      ObjectReference m = GetLocalCustomDstMarker(true)
+      if m
+        PositionCustomDstMarker(m, true, mi.X, mi.Y, PlayerRef.Z)
+        Debug.Trace("AutoWalk: OnPlayerMapMarkerStateChange: local marker pinned at (" + localPinX as Int + ", " + localPinY as Int + "), cell=" + localPinCell + ", ws=" + WorldSpaceToString(localPinWorldSpace), 1)
+      endif
+    endif
+  endif
 EndFunction
 
 Function OnCellChange(Cell newCell)
@@ -620,7 +643,14 @@ ObjectReference Function GetCustomDestinationMarkerAsync()
   ; 마커 DB가 없는 공간(실내, DiamondCity/GoodNeighbor/SanctuaryHillsWorld, 모드 월드스페이스 등)이라도
   ; 플레이어가 그 공간 안에 있으면 플레이어를 앵커로 삼아 목적지 마커를 옮겨 놓을 수 있다.
   bool isLocal = IsLocalCustomMarker(markerInfo)
-  if isLocal
+  ; 다른 공간에 미리 놓아 둔 로컬 마커인지. (실내 마커는 MarkerWorldSpace가 None이라 다른 실내에 있어도
+  ; isLocal로 판정되므로, 핀이 맞으면 핀의 공간을 우선한다.)
+  bool isRemoteLocal = IsPinnedLocalMarker(markerInfo) && !IsPlayerInPinnedSpace()
+  if isRemoteLocal
+    isLocal = false
+    staticMarker = GetLocalCustomDstMarker()
+    Debug.Trace("AutoWalk: GetCustomDestinationMarkerAsync: local custom marker pinned in another space (cell=" + localPinCell + ", ws=" + WorldSpaceToString(localPinWorldSpace) + "), dstMarker=" + staticMarker, 1)
+  elseif isLocal
     staticMarker = GetLocalCustomDstMarker(true)
     Debug.Trace("AutoWalk: GetCustomDestinationMarkerAsync: local custom marker (interior=" + PlayerRef.IsInInterior() + ", cell=" + PlayerRef.GetParentCell() + "), dstMarker=" + staticMarker, 1)
   elseif ws == WorldSpaceCommonwealth
@@ -635,6 +665,24 @@ ObjectReference Function GetCustomDestinationMarkerAsync()
     Debug.Trace("AutoWalk: Unsupported worldspace: " + WorldSpaceToString(ws), 1)
     Debug.Notification("AutoWalk: Unable to start walking to custom marker from here. You can use Destination Menu instead.")
     return None
+  endif
+
+  if isRemoteLocal
+    ; 목적지 마커는 이미 그 공간에 놓여 있다. 여기서는 옮길 수도 높이를 잴 수도 없으므로 그대로 쓴다.
+    ; 플레이어가 그 공간에 들어가면 OnCellChange -> ReRequestGroundZ가 높이를 다시 잰다.
+    CustomDestinationMarkerInfo remoteInfo = new CustomDestinationMarkerInfo
+    remoteInfo.playerMarkerX = localPinX
+    remoteInfo.playerMarkerY = localPinY
+    remoteInfo.playerMarkerZ = localPinZ
+    remoteInfo.playerMarkerZProbed = false
+    remoteInfo.nearestStaticMarkerName = ""
+    remoteInfo.nearestStaticMarker = None
+    remoteInfo.nearestStaticMarkerDistance = 0.0
+    remoteInfo.isLocal = true
+    remoteInfo.localCell = localPinCell
+    remoteInfo.localWorldSpace = localPinWorldSpace
+    currentDestinationMarkerInfo = remoteInfo
+    return staticMarker
   endif
 
   if isCalibrating
@@ -780,6 +828,51 @@ Function PositionCustomDstMarker(ObjectReference marker, bool isLocal, float x, 
     endif
   endif
   marker.SetPosition(x, y, z)
+  if isLocal
+    ; 놓은 자리를 기억한다(다른 공간에서 출발할 때 쓴다).
+    localPinValid = true
+    localPinX = x
+    localPinY = y
+    localPinZ = z
+    if PlayerRef.IsInInterior()
+      localPinCell = PlayerRef.GetParentCell()
+      localPinWorldSpace = None
+    else
+      localPinCell = None
+      localPinWorldSpace = PlayerRef.GetWorldSpace()
+    endif
+  endif
+EndFunction
+
+; 현재 Pip-Boy 커스텀 마커가, 로컬 목적지 마커를 놓아 둔 그 마커인지(좌표와 공간 종류로 대조).
+bool Function IsPinnedLocalMarker(SUP_F4SE:SUPReferenceInfo markerInfo)
+  if !localPinValid || !markerInfo || !markerInfo.exists || GetLocalCustomDstMarker() == None
+    return false
+  endif
+  if IsMarkerDBWorldSpace(markerInfo.MarkerWorldSpace)
+    return false
+  endif
+  if localPinCell
+    if markerInfo.MarkerWorldSpace != None
+      return false
+    endif
+  elseif markerInfo.MarkerWorldSpace != localPinWorldSpace
+    return false
+  endif
+  return Math.Abs(markerInfo.X - localPinX) <= LOCAL_PIN_TOLERANCE && Math.Abs(markerInfo.Y - localPinY) <= LOCAL_PIN_TOLERANCE
+EndFunction
+
+bool Function IsPlayerInPinnedSpace()
+  if localPinCell
+    return PlayerRef.GetParentCell() == localPinCell
+  endif
+  return localPinWorldSpace != None && !PlayerRef.IsInInterior() && PlayerRef.GetWorldSpace() == localPinWorldSpace
+EndFunction
+
+; 지금 목적지 정보가 플레이어가 있는 공간의 것인지. (AutoWalk의 도착 판정용: 다른 공간에 있는 로컬 목적지는
+; 좌표만으로 거리를 재면 안 된다.)
+bool Function IsCurrentDestinationInPlayerSpace()
+  return IsDestinationInfoInPlayerSpace(currentDestinationMarkerInfo)
 EndFunction
 
 ; Calibrates the custom destination marker by finding the nearest static marker.
@@ -1867,11 +1960,11 @@ Float Function GetGroundZ(float x, float y, float z, float probeLift = 1000.0)
   Debug.Trace("AutoWalk: GetGroundZ: ground probe = " + GroundProbeForm, 1)
   ObjectReference probeObject = PlayerRef.PlaceAtMe(GroundProbeForm)
   probeObject.SetPosition(x, y, z + probeLift)
-  ; 실내 셀의 ref에 PreloadExteriorCell을 부르면 Papyrus 오류가 난다("called on non-exterior ref").
-  ; 실내에서는 프로브가 플레이어와 같은 셀(이미 로드됨)에 있으므로 필요도 없다.
-  if !PlayerRef.IsInInterior()
-    probeObject.PreloadExteriorCell()
-  endif
+  ; PreloadExteriorCell()은 부르지 않는다. 예전에는 프로브를 옮긴 뒤 불렀는데, 그렇게 한 세션에서는 다음에
+  ; 다른 월드스페이스(Diamond City)를 불러올 때 매번 크래시가 났다(Fallout4.exe+0375895, 2026-12-13에 단계별로 꺼 가며 확인.
+  ; 프로브 생성/navmesh 스냅/낙하/RayCast/삭제는 그대로 두고 이 호출만 빼면 나지 않는다).
+  ; 대신 목적지가 멀 때는 출발 시점의 navmesh 스냅이 실패하고("No Navmesh found"), 목적지 셀이 로드 그리드에
+  ; 들어온 뒤 ReRequestGroundZ()의 재측정에서 값이 잡힌다(11:39:16 로그: 로드 직후 navmesh, 가까워지면 중력 낙하).
   probeObject.WaitFor3DLoad()
 
   ; --- 1) navmesh snap (remote-capable) ---
