@@ -99,6 +99,10 @@ bool property bStopMessageBox = false auto hidden
 int property WalkSpeed  = 0 auto conditional hidden ; 0: slow,   1: fast,   2: jogging,   3: running
 int property DrawWeapon = 0 auto conditional hidden ; 0: holstered,   1: unholstered
 int property Sneak      = 0 auto conditional hidden ; 0: normal,   1: sneaking
+; 0: 기존 패키지(MorsAW_PkgSlow/Fast/Jog/Run, 목적지 1024 유닛 앞에서 끝남)
+; 1: 가까이 가는 패키지(Addon.esp의 MorsAW_Pkg*Near, 128 유닛)를 쓴다. 로컬 마커(실내 등)일 때만 1.
+; 패키지 조건(GetVMQuestVariable ::NearArrival_var)이 이 이름을 읽으므로 이름을 바꾸면 안 된다.
+int property NearArrival = 0 auto conditional hidden
 
 struct locData
 	objectReference marker
@@ -160,6 +164,17 @@ float CustomMarkerSnapX = 0.0
 float CustomMarkerSnapY = 0.0
 bool bCustomMarkerPosValid = false
 float CUSTOM_MARKER_MOVE_TOLERANCE = 50.0 const
+; 가까이 가는 패키지(반경 128)를 쓸 때의 도착 판정 거리
+float NEAR_ARRIVAL_DISTANCE = 160.0 const
+; ----- 가까이 가는 패키지에서 "더 못 간다" 판정 -----
+; 마커가 닿을 수 없는 자리(벽/구조물 안, 난간 너머)에 있으면 128 유닛 안으로 들어가지 못해 패키지가 끝나지 않고,
+; 지터 감지가 걸릴 때까지 서 있게 된다(2026-12-13 Diamond City 로그: 198 유닛 앞에서 11초 넘게 정지 후 1인칭 리셋).
+; 목적지 가까이에서 거리가 변하지 않으면 그 자리가 갈 수 있는 가장 가까운 곳이라고 보고 도착 처리한다.
+float NEAR_STALL_MAX_DISTANCE = 400.0 const ; 이 거리 안에서만 판정(멀리서 문 여는 동안 서 있는 것 등을 오인하지 않게)
+float NEAR_STALL_TOLERANCE = 8.0 const      ; 타이머 한 번(1초) 사이 거리 변화가 이보다 작으면 정지로 본다
+int NEAR_STALL_TICKS = 4 const              ; 연속 횟수
+float LastArrivalCheckDist = -1.0
+int ArrivalStallCount = 0
 ; 걷는 도중 유저가 마커를 옮겨서 목적지 재설정(RetargetCustomDestinationWhileWalking)이 메뉴가 닫히기를 기다리는 중인지.
 ; 기다리는 동안 마커를 여러 번 옮겨도 재설정은 한 번만, 마지막 위치로 한다.
 bool bRetargetPending = false
@@ -860,7 +875,18 @@ event OnTimer(int _timer)
 		if bWalking && CurrentCustomDstMarker && dist <= 8192.0
 			MarkerDBScript.ReRequestGroundZ()
 		endif
-		if dist <= 300.0
+		bool nearStalled = false
+		if NearArrival == 1 && bWalking && dist <= NEAR_STALL_MAX_DISTANCE && LastArrivalCheckDist >= 0.0 && Math.Abs(dist - LastArrivalCheckDist) < NEAR_STALL_TOLERANCE
+			ArrivalStallCount += 1
+			nearStalled = ArrivalStallCount >= NEAR_STALL_TICKS
+		else
+			ArrivalStallCount = 0
+		endif
+		LastArrivalCheckDist = dist
+		if nearStalled
+			Debug.Trace("AutoWalk: OnTimer: cannot get closer than " + dist + " to the destination. Treating as arrived.", 1)
+		endif
+		if dist <= GetArrivalDistance() || nearStalled
 			CancelTimer(TimerCheckArrival)
 			MorsAW_Scene.Stop()
 		elseif bWalking
@@ -910,6 +936,8 @@ state STARTING
 	event OnBeginState(string _oldState)
 		bWalking = True
 		Debug.Trace("AutoWalk: OnBeginState(STARTING)", 1)
+		; Scene이 패키지를 고르기 전에 정해 둔다. (목적지가 바뀌어 RESTARTING을 거쳐 올 때도 여기서 다시 정해진다.)
+		UpdateNearArrival()
 		if !MorsAW_Scene.IsPlaying()
 			Debug.Trace("AutoWalk: OnBeginState(STARTING): Scene is not playing, calling MorsAW_Scene.Start()...", 1)
 			MorsAW_Scene.Start()
@@ -1159,12 +1187,40 @@ ObjectReference Function GetCustomDstMarker()
 	return marker
 EndFunction
 
+; 목적지에 따라 어느 Travel 패키지 묶음을 쓸지 정한다(NearArrival).
+; 기존 패키지는 목적지 1024 유닛 안에 들어오면 조건(GetDistance > 1024)이 깨져 Scene이 끝난다. 실외 맵 마커는
+; 그 정도면 충분하지만, 실내는 방이 그보다 작아서 출발하자마자 끝나거나 목적지 한참 앞에서 멈춘다
+; (2026-12-13 로그: 실내 걷기가 329~776 유닛 앞에서 종료, 1024 안에서 출발하면 즉시 종료).
+; 그래서 로컬 마커(실내/마커 DB가 없는 월드스페이스)일 때만 128 유닛짜리 패키지를 쓴다.
+Function UpdateNearArrival()
+	if MarkerDBScript.IsLocalCustomDstMarker(DstMarker.GetReference())
+		NearArrival = 1
+	else
+		NearArrival = 0
+	endif
+	LastArrivalCheckDist = -1.0
+	ArrivalStallCount = 0
+	Debug.Trace("AutoWalk: UpdateNearArrival(): NearArrival=" + NearArrival, 1)
+EndFunction
+
+; 도착으로 보고 Scene을 멈추는 거리(TimerCheckArrival). 패키지가 끝나는 거리보다 조금 크게 잡는다.
+float Function GetArrivalDistance()
+	if NearArrival == 1
+		return NEAR_ARRIVAL_DISTANCE
+	endif
+	return 300.0
+EndFunction
+
 ; ref가 커스텀 목적지용 마커(MarkerDB의 PlayerMapMarker*)인지.
 bool Function IsCustomDstMarkerRef(ObjectReference ref)
 	if ref == None
 		return false
 	endif
-	return ref == MarkerDBScript.PlayerMapMarkerCommonwealth || ref == MarkerDBScript.PlayerMapMarkerFarHarbor || ref == MarkerDBScript.PlayerMapMarkerNukaWorld
+	if ref == MarkerDBScript.PlayerMapMarkerCommonwealth || ref == MarkerDBScript.PlayerMapMarkerFarHarbor || ref == MarkerDBScript.PlayerMapMarkerNukaWorld
+		return true
+	endif
+	; 실내/마커 DB가 없는 월드스페이스용 마커
+	return MarkerDBScript.IsLocalCustomDstMarker(ref)
 EndFunction
 
 ; (x, y)가 목적지 계산에 쓴 마커 좌표(Raw) 또는 우리가 스냅해 놓은 좌표(Snap)와 같은 자리인지.
@@ -1211,12 +1267,17 @@ EndFunction
   
 Event Mors:AutoWalkMarkerDB.UpdateCustomDestination(AutoWalkMarkerDB akSender, Var[] _args)
 	AutoWalkMarkerDB:CustomDestinationMarkerInfo markerInfo = _args[0] as AutoWalkMarkerDB:CustomDestinationMarkerInfo
-	if markerInfo == None || markerInfo.nearestStaticMarker == None
+	; 로컬 마커(isLocal: 실내/마커 DB가 없는 월드스페이스)는 nearestStaticMarker가 원래 없다.
+	if markerInfo == None || (markerInfo.nearestStaticMarker == None && !markerInfo.isLocal)
 		; 보정 도중 마커가 바뀌어 정보가 비워진 경우. None을 그대로 쓰면 목적지가 (0, 0, 0)으로 옮겨진다.
 		Debug.Trace("AutoWalk: UpdateCustomDestination(" + GetState() + " State): empty marker info. Ignoring.", 1)
 		return
 	endif
-	Debug.trace("AutoWalk: UpdateCustomDestination("+ GetState() +" State):" + "(" + markerInfo.nearestStaticMarker.x as Int+ ", " + markerInfo.nearestStaticMarker.y as Int +", " + markerInfo.playerMarkerZ as Int+ ")", 1)
+	if markerInfo.isLocal
+		Debug.trace("AutoWalk: UpdateCustomDestination("+ GetState() +" State): local (" + markerInfo.playerMarkerX as Int+ ", " + markerInfo.playerMarkerY as Int +", " + markerInfo.playerMarkerZ as Int+ ")", 1)
+	else
+		Debug.trace("AutoWalk: UpdateCustomDestination("+ GetState() +" State):" + "(" + markerInfo.nearestStaticMarker.x as Int+ ", " + markerInfo.nearestStaticMarker.y as Int +", " + markerInfo.playerMarkerZ as Int+ ")", 1)
+	endif
 	UpdateCustomDestination(markerInfo)
 EndEvent
   
@@ -1225,7 +1286,7 @@ Function UpdateCustomDestination(AutoWalkMarkerDB:CustomDestinationMarkerInfo ma
 	; 이 이벤트가 옮겨 놓을 Pip-Boy 마커 좌표(아래 분기와 같은 규칙).
 	float targetX = markerInfo.playerMarkerX
 	float targetY = markerInfo.playerMarkerY
-	if markerInfo.nearestStaticMarkerDistance <= 3000
+	if !markerInfo.isLocal && markerInfo.nearestStaticMarkerDistance <= 3000
 		if markerInfo.nearestStaticMarkerHasFix
 			targetX = markerInfo.nearestStaticMarkerFixX
 			targetY = markerInfo.nearestStaticMarkerFixY
@@ -1270,7 +1331,18 @@ Function UpdateCustomDestination(AutoWalkMarkerDB:CustomDestinationMarkerInfo ma
 		StartTimer(arrivalCheckInterval, TimerCheckArrival)
 	endif
 
-	if markerInfo.nearestStaticMarkerDistance <= 3000
+	if markerInfo.isLocal
+		; 실내/마커 DB가 없는 월드스페이스: 스냅할 정적 마커가 없으므로 마커 좌표 그대로 간다.
+		; Pip-Boy 마커는 건드리지 않는다. (X/Y가 그대로이고, 실내는 SetPlayerMapMarker에 넘길 월드스페이스가 없다.)
+		dstName = "Custom Destination"
+		if MarkerDBScript.IsLocalCustomDstMarker(CurrentCustomDstMarker)
+			Debug.Trace("AutoWalk: UpdateCustomDestination: local destination updated to (" + markerInfo.playerMarkerX as Int+ ", " + markerInfo.playerMarkerY as Int +", " + markerInfo.playerMarkerZ as Int+ ")", 1)
+			MarkerDBScript.PositionCustomDstMarker(CurrentCustomDstMarker, true, markerInfo.playerMarkerX, markerInfo.playerMarkerY, markerInfo.playerMarkerZ)
+		else
+			; 그 사이 목적지가 다른 종류(메뉴 목적지, 월드 맵 마커)로 바뀌었다. 그 마커를 실내 좌표로 옮기면 안 된다.
+			Debug.Trace("AutoWalk: UpdateCustomDestination: local marker info but current destination is " + CurrentCustomDstMarker + ". Ignoring.", 1)
+		endif
+	elseif markerInfo.nearestStaticMarkerDistance <= 3000
 		if !bOnlyDiscovered || markerInfo.nearestStaticMarker.IsMapMarkerVisible()
 			dstName = markerInfo.nearestStaticMarkerName
 		else
